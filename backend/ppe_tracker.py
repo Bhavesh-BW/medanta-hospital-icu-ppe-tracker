@@ -31,7 +31,56 @@ MODELS = ROOT / 'models'
 DIST_DIR = ROOT / 'dist'
 KEY_FILE = ROOT / '.service-key'
 KEY = os.environ.get('VISION_SERVICE_KEY', KEY_FILE.read_text().strip() if KEY_FILE.exists() else '')
-DB_PATH = os.environ.get('PPE_TRACKER_DB', str(ROOT / 'ppe_tracker.db'))
+LIVE_DB_PATH = os.environ.get('PPE_TRACKER_DB', str(ROOT / 'ppe_tracker.db'))
+DEMO_DB_PATH = str(ROOT / 'ppe_tracker_demo.db')
+RECORDINGS_DIR = ROOT / "recordings"
+if not RECORDINGS_DIR.exists():
+    RECORDINGS_DIR = Path(r"d:\Python Projects\recordings")
+
+def get_playlist(path_or_dir):
+    if not path_or_dir:
+        return []
+    p = str(path_or_dir)
+    if os.path.isdir(p):
+        files = sorted([
+            os.path.join(p, f) for f in os.listdir(p)
+            if f.lower().endswith(('.mp4', '.avi', '.mkv', '.mov', '.ts'))
+        ])
+        if files:
+            return files
+    if not os.path.exists(p) and os.path.isdir(os.path.dirname(p)):
+        parent = os.path.dirname(p)
+        prefix = os.path.basename(p)
+        matched = sorted([
+            os.path.join(parent, f) for f in os.listdir(parent)
+            if f.lower().startswith(prefix.lower()) and f.lower().endswith(('.mp4', '.avi', '.mkv', '.mov', '.ts'))
+        ])
+        if matched:
+            return matched
+    if os.path.isfile(p):
+        return [p]
+    return [p]
+
+DEMO_PPE_RECORDINGS = {
+    'icu_8_backside': str(RECORDINGS_DIR / "icu_8_backside"),
+    'ICU8Backside': str(RECORDINGS_DIR / "icu_8_backside"),
+    'icu_8_in': str(RECORDINGS_DIR / "icu_8_in"),
+    'ICU8Inside': str(RECORDINGS_DIR / "icu_8_in"),
+    'icu_cori': str(RECORDINGS_DIR / "icu_cori"),
+    'ICU8Cori': str(RECORDINGS_DIR / "icu_cori"),
+    'icu_2': str(RECORDINGS_DIR / "icu_2"),
+    'icu2': str(RECORDINGS_DIR / "icu_2"),
+}
+MODE_STATE_FILE = ROOT / "feed_mode.json"
+CURRENT_FEED_MODE = 'live'
+if os.path.exists(MODE_STATE_FILE):
+    try:
+        with open(MODE_STATE_FILE, 'r') as fp:
+            CURRENT_FEED_MODE = json.load(fp).get('mode', 'live')
+    except Exception:
+        pass
+
+DB_PATH = DEMO_DB_PATH if CURRENT_FEED_MODE == 'demo' else LIVE_DB_PATH
 RTSP_BASE = os.environ.get('RTSP_BASE', 'rtsp://124.123.89.162:31554/live')
 DEVICE = os.environ.get('DEVICE', 'cuda:0' if torch.cuda.is_available() else 'cpu')
 
@@ -112,7 +161,7 @@ class Store:
         pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute('PRAGMA journal_mode=WAL')
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         with self.lock:
             self.db.executescript('''
                 CREATE TABLE IF NOT EXISTS devices(stream TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, url TEXT);
@@ -134,6 +183,13 @@ class Store:
                     self.db.execute('INSERT OR IGNORE INTO devices VALUES(?,?,?,1,?,?)',
                                     (cam['stream'], cam['name'], cam['role'], now, cam.get('url', '')))
                 self.db.commit()
+
+        def _daily_cleanup_worker():
+            time.sleep(120)
+            while True:
+                self.cleanup_old_events(14)
+                time.sleep(3600 * 24)
+        threading.Thread(target=_daily_cleanup_worker, daemon=True, name="DailyCleanup").start()
 
     def setting(self, key, fallback=None):
         with self.lock:
@@ -229,13 +285,23 @@ class Store:
             self.db.execute('UPDATE devices SET active=0 WHERE stream=?', (stream,))
             self.db.commit()
 
+    def cleanup_old_events(self, days=14):
+        cutoff = int(time.time() * 1000) - (days * 86400 * 1000)
+        try:
+            with self.lock:
+                cur = self.db.execute('DELETE FROM events WHERE ts < ?', (cutoff,))
+                self.db.commit()
+                if cur.rowcount > 0:
+                    print(f"[Store] Background retention check: pruned {cur.rowcount} events older than {days} days.")
+        except Exception as e:
+            print(f"[Store] Retention cleanup error: {e}")
+
     def save_event(self, stream, camera_name, status, missing, detected, confidence, ts, photo=None, person_photo=None):
         eid = uuid.uuid4().hex
         with self.lock:
             self.db.execute('INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)',
                             (eid, stream, camera_name, status, json.dumps(missing), json.dumps(detected),
                              float(confidence), ts, photo, person_photo))
-            self.db.execute('DELETE FROM events WHERE ts<?', (ts - 30 * 86400000,))
             self.db.commit()
         return eid
 
@@ -269,6 +335,55 @@ class Store:
             'photo_url': f'/events/{r[0]}/photo' if r[8] else None,
             'person_url': f'/events/{r[0]}/person' if r[9] else None,
         } for r in rows]
+
+    def events_paginated(self, since=0, until=None, status=None, stream=None, page=1, page_size=10):
+        base_where = ' WHERE ts>=?'
+        params = [since]
+        if until is not None:
+            base_where += ' AND ts<=?'
+            params.append(until)
+        if status:
+            base_where += ' AND status=?'
+            params.append(status.lower())
+        if stream:
+            base_where += ' AND stream=?'
+            params.append(stream)
+
+        with self.lock:
+            count_query = 'SELECT count(*) FROM events' + base_where
+            total_count = self.db.execute(count_query, params).fetchone()[0]
+
+            page = max(1, int(page))
+            page_size = max(5, min(100, int(page_size)))
+            offset = (page - 1) * page_size
+            total_pages = max(1, (total_count + page_size - 1) // page_size)
+
+            data_query = 'SELECT id, stream, camera_name, status, missing, detected, confidence, ts, (photo IS NOT NULL), (person_photo IS NOT NULL) FROM events' + base_where + ' ORDER BY ts DESC LIMIT ? OFFSET ?'
+            data_params = list(params) + [page_size, offset]
+            rows = self.db.execute(data_query, data_params).fetchall()
+
+        evs = [{
+            'id': r[0],
+            'stream': r[1],
+            'camera_name': r[2],
+            'status': r[3],
+            'missing': json.loads(r[4] or '[]'),
+            'detected': json.loads(r[5] or '[]'),
+            'confidence': round(r[6], 2),
+            'ts': r[7],
+            'time': format_ist_time(r[7]),
+            'date': format_ist_time(r[7], '%d %b %Y'),
+            'photo_url': f'/events/{r[0]}/photo' if r[8] else None,
+            'person_url': f'/events/{r[0]}/person' if r[9] else None,
+        } for r in rows]
+
+        return {
+            'events': evs,
+            'total_count': total_count,
+            'total_pages': total_pages,
+            'page': page,
+            'page_size': page_size
+        }
 
     def event_photo(self, eid, kind='photo'):
         col = 'person_photo' if kind == 'person' else 'photo'
@@ -340,10 +455,18 @@ class Engine:
                 if stream not in self.workers:
                     return
                 worker = self.workers[stream]
-                rtsp_url = worker.get('url') or (stream if (stream.startswith('rtsp://') or stream.startswith('http://')) else f'{RTSP_BASE}/{stream}')
+                if CURRENT_FEED_MODE == 'demo':
+                    rtsp_url = DEMO_PPE_RECORDINGS.get(stream, str(RECORDINGS_DIR / "icu_8_backside"))
+                else:
+                    rtsp_url = worker.get('url') or (stream if (stream.startswith('rtsp://') or stream.startswith('http://')) else f'{RTSP_BASE}/{stream}')
                 worker['reconnect'] = False
 
-            cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG,
+            playlist = get_playlist(rtsp_url)
+            playlist_idx = 0
+            current_source = playlist[playlist_idx] if playlist else rtsp_url
+            is_file = (playlist and len(playlist) > 0 and os.path.isfile(playlist[0])) or os.path.isfile(current_source)
+
+            cap = cv2.VideoCapture(current_source, cv2.CAP_FFMPEG,
                                    [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 6000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 6000])
             if not cap.isOpened():
                 with self.lock:
@@ -357,6 +480,15 @@ class Engine:
                 if stream in self.workers:
                     self.workers[stream]['meta']['error'] = None
 
+            video_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+            frame_delay = 1.0 / max(10.0, min(30.0, video_fps)) if is_file else 0.0
+
+            if not is_file:
+                try:
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                except Exception:
+                    pass
+
             while True:
                 with self.lock:
                     if stream not in self.workers:
@@ -366,13 +498,26 @@ class Engine:
                         break
 
                 ok, frame = cap.read()
-                if not ok:
+                if not ok or frame is None:
+                    if is_file and playlist:
+                        playlist_idx = (playlist_idx + 1) % len(playlist)
+                        current_source = playlist[playlist_idx]
+                        cap.release()
+                        cap = cv2.VideoCapture(current_source, cv2.CAP_FFMPEG)
+                        time.sleep(0.02)
+                        continue
                     break
+
+                # Discard corrupted / solid grey concealment frames from bad RTSP decode
+                if not is_file and frame.std() < 12.0:
+                    continue
                 with self.lock:
                     if stream not in self.workers:
                         cap.release()
                         return
                     self.workers[stream]['latest'] = (frame, time.monotonic())
+                if is_file and frame_delay > 0:
+                    time.sleep(frame_delay)
             cap.release()
             time.sleep(1)
 
@@ -506,8 +651,8 @@ class Engine:
                             cx2 = min(frame.shape[1], px2 + crop_margin)
                             p_crop = frame[cy1:cy2, cx1:cx2]
 
-                            ok1, p_jpg = cv2.imencode('.jpg', p_crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                            ok2, f_jpg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                            ok1, p_jpg = cv2.imencode('.jpg', p_crop, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                            ok2, f_jpg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
 
                             self.store.save_event(
                                 stream=stream,
@@ -527,7 +672,11 @@ class Engine:
                                 self.stats['violations'] += 1
 
                     scan_ms = (time.monotonic() - t0) * 1000
-                    ok, jpeg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                    # Bandwidth optimization: resize stream output to 720p and quality 65
+                    disp_w = frame.shape[1]
+                    disp_h = frame.shape[0]
+                    stream_frame = cv2.resize(frame, (720, int(disp_h * (720 / disp_w)))) if disp_w > 720 else frame
+                    ok, jpeg = cv2.imencode('.jpg', stream_frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
                     if ok:
                         with self.lock:
                             if stream in self.workers:
@@ -559,6 +708,48 @@ class Engine:
             'rules': self.store.rules(),
             **self.stats
         }
+
+    def get_feed_mode(self):
+        global CURRENT_FEED_MODE
+        return CURRENT_FEED_MODE
+
+    def set_feed_mode(self, mode=None):
+        global CURRENT_FEED_MODE, DB_PATH
+        if not mode:
+            mode = 'demo' if CURRENT_FEED_MODE == 'live' else 'live'
+        mode = 'demo' if str(mode).lower() == 'demo' else 'live'
+        
+        if mode == CURRENT_FEED_MODE:
+            return {'ok': True, 'mode': mode, 'active_db': os.path.basename(DB_PATH)}
+            
+        print(f"[PPE TRACKER] Switching feed mode: {CURRENT_FEED_MODE} -> {mode}")
+        CURRENT_FEED_MODE = mode
+        
+        try:
+            with open(MODE_STATE_FILE, 'w') as f:
+                json.dump({'mode': mode}, f)
+        except Exception:
+            pass
+            
+        if mode == 'demo':
+            DB_PATH = DEMO_DB_PATH
+            new_store = Store(DEMO_DB_PATH)
+            if len(new_store.devices()) == 0:
+                for d in self.store.devices():
+                    new_store.save_device(d['stream'], d['name'], d.get('url', ''), d.get('role', 'inside'))
+            self.store = new_store
+            Handler.store = new_store
+        else:
+            DB_PATH = LIVE_DB_PATH
+            new_store = Store(LIVE_DB_PATH)
+            self.store = new_store
+            Handler.store = new_store
+
+        with self.lock:
+            for s in list(self.workers):
+                self.workers.pop(s, None)
+        self.sync()
+        return {'ok': True, 'mode': mode, 'active_db': os.path.basename(DB_PATH)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -597,6 +788,11 @@ class Handler(BaseHTTPRequestHandler):
             # 1. API Endpoints
             if path_str == '/health':
                 return self.send_json(200, {'ok': True})
+            if path_str in ('/feed-source', '/api/feed-source'):
+                return self.send_json(200, {
+                    'mode': self.engine.get_feed_mode(),
+                    'active_db': os.path.basename(DB_PATH)
+                })
             if path_str == '/state':
                 return self.send_json(200, self.engine.state())
             if path_str == '/devices':
@@ -607,13 +803,23 @@ class Handler(BaseHTTPRequestHandler):
                 tr = q.get('time_range', [None])[0]
                 status = q.get('status', [None])[0]
                 stream = q.get('stream', [None])[0]
-                limit = min(1000, max(1, int(q.get('limit', ['100'])[0])))
+                page = q.get('page', [None])[0]
+                page_size = q.get('page_size', [None])[0]
                 if tr:
                     since, until = _get_time_window(tr)
                 else:
                     hours = min(720, max(1, float(q.get('hours', ['24'])[0])))
                     since = int(time.time() * 1000 - hours * 3600000)
                     until = None
+
+                if page is not None or page_size is not None:
+                    p = int(page or 1)
+                    ps = int(page_size or 10)
+                    res = self.store.events_paginated(since=since, until=until, status=status, stream=stream, page=p, page_size=ps)
+                    res['time_range'] = tr or '24h'
+                    return self.send_json(200, res)
+
+                limit = min(1000, max(1, int(q.get('limit', ['100'])[0])))
                 events = self.store.events(since=since, until=until, status=status, stream=stream, limit=limit)
                 return self.send_json(200, {'events': events, 'count': len(events), 'time_range': tr or '24h'})
             if path_str == '/analytics':
@@ -652,7 +858,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header('Content-Type', 'image/jpeg')
                 self.send_header('Content-Length', str(len(blob)))
-                self.send_header('Cache-Control', 'private, max-age=3600')
+                self.send_header('Cache-Control', 'public, max-age=86400, immutable')
                 self.end_headers()
                 return self.wfile.write(blob)
             if path_str.startswith('/devices/') and path_str.endswith('/stream.mjpg'):
@@ -727,6 +933,10 @@ class Handler(BaseHTTPRequestHandler):
             path_str = path_str[4:] or '/'
         try:
             data = self.body()
+            if path_str in ('/feed-source', '/api/feed-source', '/feed-source/toggle', '/api/feed-source/toggle'):
+                mode = data.get('mode')
+                res = self.engine.set_feed_mode(mode)
+                return self.send_json(200, res)
             if path_str in ('/devices', '/devices/save', '/devices/update'):
                 stream_id = data.get('stream') or data.get('id')
                 name = data.get('name', '')

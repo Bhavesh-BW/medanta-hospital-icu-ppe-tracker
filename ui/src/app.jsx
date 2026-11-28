@@ -19,6 +19,7 @@ export function App() {
   const [focusStream, setFocusStream] = useState('icu_8_in');
   const [modalImage, setModalImage] = useState(null);
   const [error, setError] = useState(null);
+  const [feedSource, setFeedSource] = useState('live');
 
   // 3-slot fixed grid state (Slot 1, Slot 2, Slot 3)
   const [gridSlots, setGridSlots] = useState(() => {
@@ -54,6 +55,13 @@ export function App() {
   });
   const [isSubmittingCam, setIsSubmittingCam] = useState(false);
 
+  // Pagination state
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const [totalCount, setTotalCount] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [isEventsLoading, setIsEventsLoading] = useState(false);
+
   // Rules form
   const [rulesForm, setRulesForm] = useState({
     required_ppe: ['mask', 'surgical_cap'],
@@ -62,14 +70,40 @@ export function App() {
     cooldown_s: 6,
   });
 
+  const fetchEvents = async (targetPage = page, targetPageSize = pageSize) => {
+    setIsEventsLoading(true);
+    try {
+      const q = new URLSearchParams({
+        time_range: timeRange,
+        page: targetPage,
+        page_size: targetPageSize,
+      });
+      if (statusFilter) q.set('status', statusFilter);
+      if (streamFilter) q.set('stream', streamFilter);
+      const res = await fetch(`/api/events?${q.toString()}`);
+      if (res.ok) {
+        const data = await res.json();
+        setEvents(data.events || []);
+        setTotalCount(data.total_count || 0);
+        setTotalPages(data.total_pages || 1);
+        setPage(data.page || targetPage);
+      }
+    } catch (e) {
+      console.error('Fetch events error:', e);
+    } finally {
+      setIsEventsLoading(false);
+    }
+  };
+
   const fetchData = async () => {
     try {
       setError(null);
-      const [stateRes, analyticsRes, eventsRes] = await Promise.all([
+      const [stateRes, analyticsRes, sourceRes] = await Promise.all([
         fetch('/api/state').then(r => (r.ok ? r.json() : null)),
         fetch(`/api/analytics?time_range=${timeRange}`).then(r => (r.ok ? r.json() : null)),
-        fetch(`/api/events?time_range=${timeRange}${statusFilter ? `&status=${statusFilter}` : ''}${streamFilter ? `&stream=${streamFilter}` : ''}&limit=100`).then(r => (r.ok ? r.json() : { events: [] })),
+        fetch('/api/feed-source').then(r => (r.ok ? r.json() : null)).catch(() => null)
       ]);
+      if (sourceRes?.mode) setFeedSource(sourceRes.mode);
 
       if (stateRes) {
         setState(stateRes);
@@ -83,18 +117,62 @@ export function App() {
         }
       }
       if (analyticsRes) setAnalytics(analyticsRes);
-      if (eventsRes?.events) setEvents(eventsRes.events);
+
+      // If viewing page 1, quietly refresh live events without UI jumping
+      if (page === 1) {
+        const q = new URLSearchParams({
+          time_range: timeRange,
+          page: 1,
+          page_size: pageSize,
+        });
+        if (statusFilter) q.set('status', statusFilter);
+        if (streamFilter) q.set('stream', streamFilter);
+        fetch(`/api/events?${q.toString()}`)
+          .then(r => r.ok ? r.json() : null)
+          .then(data => {
+            if (data && data.events) {
+              setEvents(data.events);
+              setTotalCount(data.total_count || 0);
+              setTotalPages(data.total_pages || 1);
+            }
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       console.error('Fetch error:', err);
       setError('Cannot connect to PPE Tracker backend.');
     }
   };
 
+  const handleToggleFeedSource = async () => {
+    const nextMode = feedSource === 'demo' ? 'live' : 'demo';
+    try {
+      const res = await fetch('/api/feed-source', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: nextMode })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.mode) {
+        setFeedSource(data.mode);
+        fetchData();
+        fetchEvents(1, pageSize);
+      }
+    } catch (e) {
+      console.error("Toggle feed source error:", e);
+    }
+  };
+
+  useEffect(() => {
+    setPage(1);
+    fetchEvents(1, pageSize);
+  }, [timeRange, statusFilter, streamFilter, pageSize]);
+
   useEffect(() => {
     fetchData();
     const interval = setInterval(fetchData, 4000);
     return () => clearInterval(interval);
-  }, [timeRange, statusFilter, streamFilter]);
+  }, [timeRange, statusFilter, streamFilter, page, pageSize]);
 
   const handleTogglePpeItem = (item) => {
     const list = [...rulesForm.required_ppe];
@@ -305,6 +383,40 @@ export function App() {
 
           <button className="btn" onClick={fetchData} title="Refresh data">
             ↻
+          </button>
+
+          {/* Feed Source Mode Toggle Pill */}
+          <button
+            type="button"
+            onClick={handleToggleFeedSource}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '7px',
+              padding: '6px 14px',
+              borderRadius: '8px',
+              fontSize: '12px',
+              fontWeight: '700',
+              cursor: 'pointer',
+              border: feedSource === 'demo' ? '1.5px solid #8b5cf6' : '1.5px solid #10b981',
+              backgroundColor: feedSource === 'demo' ? '#f5f3ff' : '#ecfdf5',
+              color: feedSource === 'demo' ? '#6d28d9' : '#047857',
+              boxShadow: '0 1px 2px rgba(0,0,0,0.04)',
+              transition: 'all 0.2s ease'
+            }}
+            title={feedSource === 'demo' ? "Currently playing Demo Recordings. Click to switch to Live RTSP Feeds." : "Currently streaming Live RTSP Feeds. Click to switch to Demo Recordings."}
+          >
+            <span style={{
+              width: '8px',
+              height: '8px',
+              borderRadius: '50%',
+              backgroundColor: feedSource === 'demo' ? '#7c3aed' : '#10b981',
+              boxShadow: feedSource === 'demo' ? '0 0 6px #7c3aed' : '0 0 6px #10b981'
+            }}></span>
+            <span>{feedSource === 'demo' ? '🎬 Demo Mode (Recordings)' : '🟢 Live Feeds Active'}</span>
+            <span style={{ fontSize: '10px', opacity: 0.7, textDecoration: 'underline', marginLeft: '2px' }}>
+              (Switch)
+            </span>
           </button>
 
           <button
@@ -602,7 +714,7 @@ export function App() {
                     </td>
                   </tr>
                 ) : (
-                  events.slice(0, 40).map(ev => (
+                  events.map(ev => (
                     <tr key={ev.id}>
                       <td>
                         <b style={{ color: '#1e293b', whiteSpace: 'nowrap' }}>
@@ -661,6 +773,89 @@ export function App() {
                 )}
               </tbody>
             </table>
+          </div>
+
+          {/* Pagination Toolbar */}
+          <div style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            padding: '12px 18px',
+            borderTop: '1px solid #e2e8f0',
+            fontSize: 13,
+            color: '#64748b',
+            background: '#f8fafc',
+            borderBottomLeftRadius: 12,
+            borderBottomRightRadius: 12,
+            flexWrap: 'wrap',
+            gap: 10
+          }}>
+            <div style={{ fontWeight: 500 }}>
+              Showing {totalCount > 0 ? (page - 1) * pageSize + 1 : 0} to {Math.min(page * pageSize, totalCount)} of {totalCount} events
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                disabled={page <= 1 || isEventsLoading}
+                onClick={() => fetchEvents(page - 1, pageSize)}
+                style={{
+                  padding: '5px 12px',
+                  borderRadius: 6,
+                  border: '1px solid #cbd5e1',
+                  background: page <= 1 ? '#f1f5f9' : '#ffffff',
+                  color: page <= 1 ? '#94a3b8' : '#334155',
+                  cursor: page <= 1 ? 'not-allowed' : 'pointer',
+                  fontWeight: 600,
+                  fontSize: 12
+                }}
+              >
+                ◀ Previous
+              </button>
+
+              <span style={{ fontWeight: 700, color: '#1e293b', padding: '0 6px', fontSize: 13 }}>
+                Page {page} of {totalPages}
+              </span>
+
+              <button
+                type="button"
+                disabled={page >= totalPages || isEventsLoading}
+                onClick={() => fetchEvents(page + 1, pageSize)}
+                style={{
+                  padding: '5px 12px',
+                  borderRadius: 6,
+                  border: '1px solid #cbd5e1',
+                  background: page >= totalPages ? '#f1f5f9' : '#ffffff',
+                  color: page >= totalPages ? '#94a3b8' : '#334155',
+                  cursor: page >= totalPages ? 'not-allowed' : 'pointer',
+                  fontWeight: 600,
+                  fontSize: 12
+                }}
+              >
+                Next ▶
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span>Rows per page:</span>
+              <select
+                value={pageSize}
+                onChange={e => setPageSize(Number(e.target.value))}
+                style={{
+                  padding: '4px 8px',
+                  borderRadius: 6,
+                  border: '1px solid #cbd5e1',
+                  background: '#ffffff',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  color: '#334155'
+                }}
+              >
+                <option value={10}>10</option>
+                <option value={25}>25</option>
+                <option value={50}>50</option>
+              </select>
+            </div>
           </div>
         </div>
 
