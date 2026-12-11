@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 const keyFile = fileURLToPath(new URL('../backend/.service-key', import.meta.url));
 const KEY = process.env.VISION_SERVICE_KEY || (existsSync(keyFile) ? readFileSync(keyFile, 'utf8').trim() : '');
-const TARGET = process.env.PPE_API || 'http://124.123.89.162:31018';
+const TARGET = process.env.PPE_API || 'http://127.0.0.1:8186';
 
 export default defineConfig({
   server: {

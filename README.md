@@ -1,6 +1,6 @@
-# Medanta Hospital - ICU PPE Kit Compliance Monitor
+# Harley's - Kitchen Hygiene Monitor
 
-> Real-time AI computer vision system for hospital Intensive Care Units (ICUs) and isolation wards. Tracks medical personnel compliance with Personal Protective Equipment (PPE) including masks, gloves, gowns, and caps to prevent cross-contamination and healthcare-associated infections (HAIs).
+> Kitchen hygiene monitoring for Harley's. Watches the kitchen camera for mask, gloves, and hair cover.
 
 ---
 
@@ -8,7 +8,7 @@
 - Real-time YOLOv11 person detection paired with YOLOv11-pose estimation
 - Multi-class PPE compliance verification (Mask, Gown, Gloves, Cap)
 - Automated violation logging with timestamped incident snapshots
-- Configurable ICU bed and sanitization zone boundaries
+- Zones for the kitchen camera can be drawn on the live view
 - Live MJPEG stream with color-coded bounding boxes and compliance HUD
 - SQLite event logging and historical audit trail analytics
 - Zero-setup bundled web dashboard (runs directly via Python backend)

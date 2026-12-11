@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import './theme.css';
 
@@ -6,6 +6,64 @@ function formatTime(ts) {
   if (!ts) return '—';
   const d = new Date(ts);
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+const WEAR_LABELS = {
+  mask: 'face mask',
+  surgical_cap: 'hair cover',
+  gloves: 'gloves',
+  surgical_gown: 'apron',
+};
+
+function wearLabel(name) {
+  const key = String(name || '');
+  return WEAR_LABELS[key] || key.replace(/_/g, ' ');
+}
+
+function LiveVideo({ streamId }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    let pc;
+    let closed = false;
+    const start = async () => {
+      pc = new RTCPeerConnection({ iceServers: [] });
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.ontrack = (event) => {
+        const el = ref.current;
+        if (!el) return;
+        el.srcObject = event.streams[0];
+        el.play().catch(() => {});
+      };
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await new Promise((resolve) => {
+        if (pc.iceGatheringState === 'complete') return resolve();
+        const done = () => {
+          if (pc.iceGatheringState === 'complete') {
+            pc.removeEventListener('icegatheringstatechange', done);
+            resolve();
+          }
+        };
+        pc.addEventListener('icegatheringstatechange', done);
+        setTimeout(resolve, 1500);
+      });
+      if (closed) return;
+      const res = await fetch('/api/webrtc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sdp: pc.localDescription.sdp, type: 'offer', stream: streamId }),
+      });
+      const answer = await res.json();
+      if (closed || !res.ok) return;
+      await pc.setRemoteDescription(answer);
+    };
+    start().catch(() => {});
+    return () => {
+      closed = true;
+      if (pc) pc.close();
+    };
+  }, [streamId]);
+  return <video ref={ref} autoPlay muted playsInline />;
 }
 
 export function App() {
@@ -16,7 +74,7 @@ export function App() {
   const [statusFilter, setStatusFilter] = useState('');
   const [streamFilter, setStreamFilter] = useState('');
   const [viewMode, setViewMode] = useState('grid'); // 'grid' | 'focus'
-  const [focusStream, setFocusStream] = useState('icu_8_in');
+  const [focusStream, setFocusStream] = useState('kitchen_view_1');
   const [modalImage, setModalImage] = useState(null);
   const [error, setError] = useState(null);
   const [feedSource, setFeedSource] = useState('live');
@@ -30,7 +88,7 @@ export function App() {
         if (Array.isArray(parsed) && parsed.length === 3) return parsed;
       }
     } catch (e) {}
-    return ['icu_8_backside', 'icu_8_in', 'icu_cori'];
+    return ['kitchen_view_1', '', ''];
   });
 
   const updateGridSlot = (slotIdx, streamKey) => {
@@ -69,6 +127,7 @@ export function App() {
     ppe_conf: 0.20,
     cooldown_s: 6,
   });
+  const rulesHydrated = useRef(false);
 
   const fetchEvents = async (targetPage = page, targetPageSize = pageSize) => {
     setIsEventsLoading(true);
@@ -107,9 +166,10 @@ export function App() {
 
       if (stateRes) {
         setState(stateRes);
-        if (stateRes.rules) {
+        if (stateRes.rules && !rulesHydrated.current) {
+          rulesHydrated.current = true;
           setRulesForm({
-            required_ppe: stateRes.rules.required_ppe || ['mask', 'surgical_cap'],
+            required_ppe: (stateRes.rules.required_ppe || ['mask', 'surgical_cap']).filter(item => item !== 'surgical_gown'),
             person_conf: stateRes.rules.person_conf ?? 0.35,
             ppe_conf: stateRes.rules.ppe_conf ?? 0.20,
             cooldown_s: stateRes.rules.cooldown_s ?? 6,
@@ -140,7 +200,7 @@ export function App() {
       }
     } catch (err) {
       console.error('Fetch error:', err);
-      setError('Cannot connect to PPE Tracker backend.');
+      setError('Cannot connect to the kitchen camera.');
     }
   };
 
@@ -174,15 +234,30 @@ export function App() {
     return () => clearInterval(interval);
   }, [timeRange, statusFilter, streamFilter, page, pageSize]);
 
-  const handleTogglePpeItem = (item) => {
-    const list = [...rulesForm.required_ppe];
+  const handleTogglePpeItem = async (item) => {
+    const list = rulesForm.required_ppe.filter(name => name !== 'surgical_gown');
     const idx = list.indexOf(item);
     if (idx >= 0) {
-      if (list.length > 1) list.splice(idx, 1);
+      if (list.length <= 1) return;
+      list.splice(idx, 1);
     } else {
       list.push(item);
     }
-    setRulesForm({ ...rulesForm, required_ppe: list });
+    const next = { ...rulesForm, required_ppe: list };
+    setRulesForm(next);
+    rulesHydrated.current = true;
+    try {
+      const res = await fetch('/api/rules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      });
+      if (!res.ok) throw new Error('save failed');
+    } catch (err) {
+      rulesHydrated.current = false;
+      setError('Could not save kitchen wear. The checkbox will reload from the saved rules.');
+      fetchData();
+    }
   };
 
   const handleSaveRules = async (e) => {
@@ -191,10 +266,13 @@ export function App() {
       const res = await fetch('/api/rules', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(rulesForm),
+        body: JSON.stringify({
+          ...rulesForm,
+          required_ppe: rulesForm.required_ppe.filter(name => name !== 'surgical_gown'),
+        }),
       });
       if (res.ok) {
-        alert('PPE compliance rules saved successfully!');
+        alert('Kitchen wear rules saved.');
         fetchData();
       }
     } catch (err) {
@@ -203,9 +281,7 @@ export function App() {
   };
 
   const devices = (state?.devices || [
-    { stream: 'icu_8_backside', name: 'ICU 8 Backside', role: 'inside', active: true, url: 'rtsp://124.123.89.162:31554/live/icu_8_backside' },
-    { stream: 'icu_8_in', name: 'ICU 8 Inside', role: 'inside', active: true, url: 'rtsp://124.123.89.162:31554/live/icu_8_in' },
-    { stream: 'icu_cori', name: 'ICU 7 8 Corridor', role: 'corridor', active: true, url: 'rtsp://124.123.89.162:31554/live/icu_cori' },
+    { stream: 'kitchen_view_1', name: 'Kitchen View 1', role: 'inside', active: true, url: 'rtsp://124.123.89.162:31554/live/kitchen_view_1' },
   ]).filter(d => d.active !== false);
 
   const workers = state?.workers || {};
@@ -327,110 +403,48 @@ export function App() {
       {/* Top Bar */}
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-              <path d="M9 12l2 2 4-4" />
-            </svg>
-          </div>
+          <div className="brand-mark" aria-hidden="true">H</div>
           <div>
-            <h1>Medanta ICU · PPE Compliance Monitor</h1>
-            <p>Live Multi-Camera Person Bounding Box & Protocol Enforcement</p>
+            <p className="brand-kicker">Fine Baking</p>
+            <h1>Harley's</h1>
+            <p>Kitchen hygiene · live wear checks</p>
           </div>
         </div>
 
-        <div className="flex">
-          <button
-            className={`btn ${viewMode === 'grid' ? 'primary' : ''}`}
-            onClick={() => setViewMode('grid')}
-            title="Camera Grid View"
-          >
-            ⊞ Camera Grid
-          </button>
-
-          <button
-            className={`btn ${viewMode === 'focus' ? 'primary' : ''}`}
-            onClick={() => setViewMode('focus')}
-            title="Single Camera Focus"
-          >
-            □ Focus Mode
-          </button>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <span style={{ fontSize: 12, color: '#64748b', fontWeight: 600 }}>Period:</span>
-            <select
-              value={timeRange}
-              onChange={(e) => setTimeRange(e.target.value)}
-              style={{
-                padding: '6px 10px',
-                borderRadius: 8,
-                border: '1px solid #cbd5e1',
-                fontSize: 12,
-                background: 'white',
-                fontWeight: 600,
-                color: '#1e293b',
-                cursor: 'pointer'
-              }}
-              title="Filter by shift or historical evidence"
-            >
-              <option value="today">Today (Live Shift)</option>
-              <option value="yesterday">Yesterday</option>
-              <option value="3days">Last 3 Days</option>
-              <option value="7days">Last 7 Days</option>
-              <option value="all">All Time (Archive)</option>
-            </select>
+        <div className="top-actions">
+          <div className="seg" role="group" aria-label="Camera view">
+            <button type="button" className={viewMode === 'grid' ? 'on' : ''} onClick={() => setViewMode('grid')}>Overview</button>
+            <button type="button" className={viewMode === 'focus' ? 'on' : ''} onClick={() => setViewMode('focus')}>Focus</button>
           </div>
 
-          <button className="btn" onClick={fetchData} title="Refresh data">
-            ↻
-          </button>
+          <select
+            className="period-select"
+            value={timeRange}
+            onChange={(e) => setTimeRange(e.target.value)}
+            title="Filter by shift or historical evidence"
+          >
+            <option value="today">Today</option>
+            <option value="yesterday">Yesterday</option>
+            <option value="3days">Last 3 days</option>
+            <option value="7days">Last 7 days</option>
+            <option value="all">All time</option>
+          </select>
 
-          {/* Feed Source Mode Toggle Pill */}
+          <button className="btn" onClick={fetchData} title="Refresh data">Refresh</button>
+
           <button
             type="button"
+            className={`feed-pill ${feedSource}`}
             onClick={handleToggleFeedSource}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '7px',
-              padding: '6px 14px',
-              borderRadius: '8px',
-              fontSize: '12px',
-              fontWeight: '700',
-              cursor: 'pointer',
-              border: feedSource === 'demo' ? '1.5px solid #8b5cf6' : '1.5px solid #10b981',
-              backgroundColor: feedSource === 'demo' ? '#f5f3ff' : '#ecfdf5',
-              color: feedSource === 'demo' ? '#6d28d9' : '#047857',
-              boxShadow: '0 1px 2px rgba(0,0,0,0.04)',
-              transition: 'all 0.2s ease'
-            }}
-            title={feedSource === 'demo' ? "Currently playing Demo Recordings. Click to switch to Live RTSP Feeds." : "Currently streaming Live RTSP Feeds. Click to switch to Demo Recordings."}
+            title={feedSource === 'demo' ? 'Playing recordings. Switch to the live camera.' : 'Live camera. Switch to recordings.'}
           >
-            <span style={{
-              width: '8px',
-              height: '8px',
-              borderRadius: '50%',
-              backgroundColor: feedSource === 'demo' ? '#7c3aed' : '#10b981',
-              boxShadow: feedSource === 'demo' ? '0 0 6px #7c3aed' : '0 0 6px #10b981'
-            }}></span>
-            <span>{feedSource === 'demo' ? '🎬 Demo Mode (Recordings)' : '🟢 Live Feeds Active'}</span>
-            <span style={{ fontSize: '10px', opacity: 0.7, textDecoration: 'underline', marginLeft: '2px' }}>
-              (Switch)
-            </span>
-          </button>
-
-          <button
-            className="btn primary"
-            onClick={() => openAddModal('auto')}
-            style={{ fontWeight: 800 }}
-            title="Add a new camera"
-          >
-            + Add Camera
+            <span className="dot" />
+            {feedSource === 'demo' ? 'Demo' : 'Live'}
           </button>
 
           <div className={`status-pill ${isRunning ? 'live' : 'down'}`}>
             <span className="dot" />
-            {isRunning ? `Inference Live (${state?.device || 'CPU'})` : 'Engine Offline'}
+            {isRunning ? 'Watching' : 'Offline'}
           </div>
         </div>
       </header>
@@ -440,123 +454,81 @@ export function App() {
       {/* Real-Time KPIs */}
       <section className="kpis">
         <div className="kpi" style={{ '--kpi': 'var(--teal-500)' }}>
-          <span>ICU Compliance Rate</span>
+          <span>Kitchen Compliance</span>
           <b style={{ color: complianceRate < 80 ? 'var(--red-500)' : 'var(--teal-700)' }}>
             {complianceRate}%
           </b>
-          <small>Mask + surgical cap compliant</small>
+          <small>Mask and hair cover</small>
         </div>
 
         <div className="kpi" style={{ '--kpi': 'var(--green-500)' }}>
-          <span>Compliant Persons</span>
-          <b style={{ color: '#15803d' }}>{analytics?.compliant_count ?? 0}</b>
-          <small>Passed all required PPE items</small>
+          <span>Compliant Staff</span>
+          <b style={{ color: '#2f7d4a' }}>{analytics?.compliant_count ?? 0}</b>
+          <small>Wearing the required items</small>
         </div>
 
         <div className="kpi" style={{ '--kpi': 'var(--red-500)' }}>
           <span>Violations Logged</span>
           <b style={{ color: 'var(--red-500)' }}>{analytics?.violation_count ?? 0}</b>
-          <small>Missing mask or surgical cap</small>
+          <small>Missing mask or hair cover</small>
         </div>
 
         <div className="kpi" style={{ '--kpi': '#64748b' }}>
           <span>Total Checks</span>
           <b>{analytics?.total_checks ?? 0}</b>
-          <small>Monitored persons in window</small>
+          <small>Kitchen staff checked in this window</small>
         </div>
       </section>
 
       {/* Main Grid */}
-      <div className="grid">
-        {/* Live Camera Section */}
-        <div className="card span12">
+      <div className="workspace">
+        <div className="card cam-card">
           <div className="head">
-            <div className="flex">
-              <h3>Live ICU Camera Feeds (3-Slot Grid)</h3>
-              <span className="badge compliant">● Green: Compliant</span>
-              <span className="badge violation">● Red: Violation</span>
+            <div>
+              <h3>{devices.length === 1 ? 'Kitchen Camera' : `Kitchen Cameras (${devices.length})`}</h3>
+              <small>Green boxes are compliant · red boxes are missing wear</small>
             </div>
-
-            <div className="flex">
-              {viewMode === 'focus' ? (
-                <div className="flex">
-                  <span style={{ fontSize: 11, fontWeight: 700 }}>Select Camera:</span>
-                  <select value={focusStream} onChange={e => setFocusStream(e.target.value)}>
-                    {devices.map(d => (
-                      <option key={d.stream} value={d.stream}>
-                        {d.name} ({d.stream})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ) : (
-                <button
-                  className="btn primary sm"
-                  onClick={() => openAddModal('auto')}
-                >
-                  + Add Camera
-                </button>
-              )}
-            </div>
+            {viewMode === 'focus' ? (
+              <select className="period-select" value={focusStream} onChange={e => setFocusStream(e.target.value)}>
+                {devices.map(d => (
+                  <option key={d.stream} value={d.stream}>{d.name}</option>
+                ))}
+              </select>
+            ) : (
+              <button className="btn sm" onClick={() => openAddModal('auto')}>Add</button>
+            )}
           </div>
 
-          <div className="body" style={{ background: '#0b1329', padding: 14 }}>
+          <div className="body">
             {viewMode === 'grid' ? (
-              /* Fixed 3-Slot Grid Layout */
               <div className="cam-grid">
-                {[0, 1, 2].map(slotIdx => {
-                  const currentStream = gridSlots[slotIdx];
-                  const currentDev = findDevice(currentStream) || (devices[slotIdx] ? devices[slotIdx] : null);
-                  const worker = currentDev ? workers[currentDev.stream] : null;
-
-                  if (!currentDev) {
-                    /* Empty Slot Placeholder */
-                    return (
-                      <div key={`empty-slot-${slotIdx}`} className="cam-tile empty-slot">
-                        <div className="empty-slot-content">
-                          <div className="empty-slot-icon">📹</div>
-                          <h4>Slot {slotIdx + 1} — Available</h4>
-                          <p>Select a camera to view in this slot, or add a new camera stream.</p>
-                          <div className="empty-slot-actions">
-                            <select
-                              onChange={e => updateGridSlot(slotIdx, e.target.value)}
-                              defaultValue=""
-                            >
-                              <option value="" disabled>Choose Camera to Display...</option>
-                              {devices.map(dev => (
-                                <option key={dev.stream} value={dev.stream}>
-                                  {dev.name}
-                                </option>
-                              ))}
-                            </select>
-                            <button
-                              className="btn sm primary"
-                              onClick={() => openAddModal(slotIdx)}
-                            >
-                              + Add New Camera
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }
-
+                {devices.length === 0 ? (
+                  <div className="cam-tile empty-slot">
+                    <div className="empty-slot-content">
+                      <div className="empty-slot-icon">📹</div>
+                      <h4>No camera configured</h4>
+                      <p>Add a kitchen camera to start wear checks.</p>
+                      <button className="btn sm primary" onClick={() => openAddModal('auto')}>
+                        + Add Camera
+                      </button>
+                    </div>
+                  </div>
+                ) : devices.map(currentDev => {
+                  const worker = workers[currentDev.stream];
                   return (
                     <div
-                      key={`slot-${slotIdx}-${currentDev.stream}`}
+                      key={currentDev.stream}
                       className="cam-tile active"
                       style={{ cursor: 'pointer' }}
                       title="Click video to zoom in Focus Mode"
                     >
                       <div className="cam-tile-head">
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, overflow: 'hidden' }}>
-                          <span className="slot-badge">Slot {slotIdx + 1}</span>
                           <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                             📹 {currentDev.name}
                           </span>
                         </div>
                         <div className="flex" style={{ gap: 6 }}>
-                          {/* Quick Edit Camera URL & Name Button */}
                           <button
                             className="btn sm"
                             onClick={(e) => {
@@ -575,22 +547,6 @@ export function App() {
                           >
                             ✏️ Edit
                           </button>
-
-                          {/* Inline Slot Camera Replacer */}
-                          <select
-                            className="slot-selector"
-                            value={currentDev.stream}
-                            onChange={e => updateGridSlot(slotIdx, e.target.value)}
-                            title="Replace camera in this slot"
-                            onClick={e => e.stopPropagation()}
-                          >
-                            <option disabled value="">Switch Camera...</option>
-                            {devices.map(dev => (
-                              <option key={dev.stream} value={dev.stream}>
-                                {dev.name} {gridSlots.includes(dev.stream) && dev.stream !== currentDev.stream ? '● In Grid' : ''}
-                              </option>
-                            ))}
-                          </select>
 
                           {worker?.fps ? (
                             <span style={{ color: '#4ade80', fontSize: 10, whiteSpace: 'nowrap' }}>
@@ -611,14 +567,7 @@ export function App() {
                           setViewMode('focus');
                         }}
                       >
-                        <img
-                          src={`/api/devices/${currentDev.stream}/stream.mjpg`}
-                          alt={currentDev.name}
-                          onError={e => {
-                            e.target.style.display = 'none';
-                            if (e.target.nextSibling) e.target.nextSibling.style.display = 'block';
-                          }}
-                        />
+                        <LiveVideo streamId={currentDev.stream} />
                         <div className="cam-empty" style={{ display: 'none' }}>
                           Connecting to {currentDev.name} stream...
                         </div>
@@ -650,15 +599,12 @@ export function App() {
                             {worker?.fps || 0} FPS · {worker?.scan_ms || 0}ms scan
                           </span>
                           <span className={`badge ${worker?.violations ? 'violation' : 'compliant'}`}>
-                            {worker?.persons || 0} Persons · {worker?.violations || 0} Violations
+                            {worker?.persons || 0} staff · {worker?.violations || 0} missed wear
                           </span>
                         </div>
                       </div>
-                      <div className="cam-stage" style={{ minHeight: 480 }}>
-                        <img
-                          src={`/api/devices/${currentDev.stream}/stream.mjpg`}
-                          alt={currentDev.name}
-                        />
+                      <div className="cam-stage">
+                        <LiveVideo streamId={currentDev.stream} />
                       </div>
                     </div>
                   );
@@ -669,11 +615,11 @@ export function App() {
         </div>
 
         {/* Audit Log Table */}
-        <div className="card span8">
+        <div className="card log-card">
           <div className="head">
             <div>
-              <h3>PPE Compliance & Violation Log</h3>
-              <small>Real-time person checks with snapshot evidence</small>
+              <h3>Compliance Log</h3>
+              <small>One count per employee until that item is worn again</small>
             </div>
 
             <div className="flex">
@@ -699,17 +645,18 @@ export function App() {
               <thead>
                 <tr>
                   <th>Timestamp</th>
+                  <th>Staff</th>
                   <th>Camera</th>
                   <th>Status</th>
-                  <th>Missing PPE</th>
-                  <th>Detected Items</th>
-                  <th>Person Snapshot</th>
+                  <th>Missing wear</th>
+                  <th>Seen on staff</th>
+                  <th>Staff snapshot</th>
                 </tr>
               </thead>
               <tbody>
                 {events.length === 0 ? (
                   <tr>
-                    <td colSpan="6" className="empty">
+                    <td colSpan="7" className="empty">
                       No events logged matching current filter.
                     </td>
                   </tr>
@@ -720,6 +667,9 @@ export function App() {
                         <b style={{ color: '#1e293b', whiteSpace: 'nowrap' }}>
                           {timeRange !== 'today' && ev.date ? `${ev.date} ` : ''}{formatTime(ev.ts)}
                         </b>
+                      </td>
+                      <td>
+                        <span style={{ fontWeight: 700 }}>{ev.employee_name || ev.employee_id || 'Unnamed staff'}</span>
                       </td>
                       <td>
                         <span style={{ fontWeight: 600 }}>{ev.camera_name}</span>
@@ -734,7 +684,7 @@ export function App() {
                           {ev.missing && ev.missing.length > 0 ? (
                             ev.missing.map((m, idx) => (
                               <span key={idx} className="chip missing">
-                                No {m.replace('_', ' ')}
+                                No {wearLabel(m)}
                               </span>
                             ))
                           ) : (
@@ -747,7 +697,7 @@ export function App() {
                           {ev.detected && ev.detected.length > 0 ? (
                             ev.detected.map((d, idx) => (
                               <span key={idx} className="chip found">
-                                {d.replace('_', ' ')}
+                                {wearLabel(d)}
                               </span>
                             ))
                           ) : (
@@ -760,7 +710,7 @@ export function App() {
                           <img
                             className="thumb-person"
                             src={`/api${ev.person_url}`}
-                            alt="Person crop"
+                            alt="Staff snapshot"
                             onClick={() => setModalImage(`/api${ev.photo_url || ev.person_url}`)}
                             title="Click to view full camera snapshot"
                           />
@@ -860,17 +810,19 @@ export function App() {
         </div>
 
         {/* Rule Configurator & Registered Cameras */}
-        <div className="card span4">
+        <div className="card rules-card">
           <div className="head">
-            <h3>Protocol Configuration</h3>
-            <small>Tuning required PPE & detection sensitivity</small>
+            <div>
+              <h3>Kitchen Rules</h3>
+              <small>Required wear and detection sensitivity</small>
+            </div>
           </div>
 
           <div className="body">
             <form onSubmit={handleSaveRules} className="field" style={{ gap: 14 }}>
               <div>
                 <span style={{ fontSize: 10, fontWeight: 800, textTransform: 'uppercase', color: '#64748b' }}>
-                  Required PPE Checklist
+                  Required Kitchen Wear
                 </span>
                 <div style={{ display: 'grid', gap: 8, marginTop: 8 }}>
                   <label className="check">
@@ -879,7 +831,7 @@ export function App() {
                       checked={rulesForm.required_ppe.includes('mask')}
                       onChange={() => handleTogglePpeItem('mask')}
                     />
-                    <span>Medical Mask (Mandatory)</span>
+                    <span>Face Mask</span>
                   </label>
 
                   <label className="check">
@@ -888,7 +840,7 @@ export function App() {
                       checked={rulesForm.required_ppe.includes('surgical_cap')}
                       onChange={() => handleTogglePpeItem('surgical_cap')}
                     />
-                    <span>Surgical Cap / Hairnet (Mandatory)</span>
+                    <span>Hair Cover</span>
                   </label>
 
                   <label className="check">
@@ -897,22 +849,13 @@ export function App() {
                       checked={rulesForm.required_ppe.includes('gloves')}
                       onChange={() => handleTogglePpeItem('gloves')}
                     />
-                    <span>Medical Gloves</span>
-                  </label>
-
-                  <label className="check">
-                    <input
-                      type="checkbox"
-                      checked={rulesForm.required_ppe.includes('surgical_gown')}
-                      onChange={() => handleTogglePpeItem('surgical_gown')}
-                    />
-                    <span>Surgical Gown / Apron</span>
+                    <span>Gloves</span>
                   </label>
                 </div>
               </div>
 
               <div className="field">
-                <span>Person Confidence Threshold ({Math.round(rulesForm.person_conf * 100)}%)</span>
+                <span>Staff confidence ({Math.round(rulesForm.person_conf * 100)}%)</span>
                 <input
                   type="range"
                   min="0.15"
@@ -924,7 +867,7 @@ export function App() {
               </div>
 
               <div className="field">
-                <span>PPE Item Confidence Threshold ({Math.round(rulesForm.ppe_conf * 100)}%)</span>
+                <span>Wear confidence ({Math.round(rulesForm.ppe_conf * 100)}%)</span>
                 <input
                   type="range"
                   min="0.10"
@@ -936,7 +879,7 @@ export function App() {
               </div>
 
               <div className="field">
-                <span>Audit Cooldown (seconds per person)</span>
+                <span>Pause between checks (seconds per staff member)</span>
                 <input
                   type="number"
                   min="1"
@@ -957,7 +900,7 @@ export function App() {
             <div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
                 <h4 style={{ margin: 0, fontSize: 12, fontWeight: 800 }}>
-                  Registered ICU Cameras ({devices.length})
+                  Registered Cameras ({devices.length})
                 </h4>
                 <button
                   className="btn sm"
@@ -970,7 +913,6 @@ export function App() {
 
               <div style={{ display: 'grid', gap: 8 }}>
                 {devices.map(d => {
-                  const slotIndex = gridSlots.indexOf(d.stream);
                   return (
                     <div
                       key={d.stream}
@@ -990,13 +932,6 @@ export function App() {
                           <b style={{ fontSize: 12, color: '#1e293b', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                             {d.name}
                           </b>
-                          {slotIndex !== -1 ? (
-                            <span className="slot-badge">Slot {slotIndex + 1}</span>
-                          ) : (
-                            <span className="badge" style={{ background: '#f1f5f9', color: '#64748b' }}>
-                              In Pool
-                            </span>
-                          )}
                         </div>
                         <small style={{ color: '#64748b', display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', fontSize: 10 }}>
                           {d.url || d.stream}
@@ -1012,19 +947,6 @@ export function App() {
                         >
                           ✏️ Edit
                         </button>
-
-                        <select
-                          className="slot-selector"
-                          style={{ fontSize: 10, padding: '3px 6px', maxWidth: 90 }}
-                          value={slotIndex !== -1 ? String(slotIndex) : ''}
-                          onChange={e => updateGridSlot(parseInt(e.target.value, 10), d.stream)}
-                          title="Assign to grid slot"
-                        >
-                          <option value="" disabled>Show in...</option>
-                          <option value="0">Slot 1</option>
-                          <option value="1">Slot 2</option>
-                          <option value="2">Slot 3</option>
-                        </select>
 
                         <button
                           className="btn sm danger"
@@ -1073,7 +995,7 @@ export function App() {
                   <input
                     type="text"
                     required
-                    placeholder="e.g. ICU 7 8 Corridor"
+                    placeholder="e.g. Kitchen View 1"
                     value={cameraModal.name}
                     onChange={e => setCameraModal({ ...cameraModal, name: e.target.value })}
                   />
@@ -1084,7 +1006,7 @@ export function App() {
                   <input
                     type="text"
                     required
-                    placeholder="e.g. rtsp://124.123.89.162:31554/live/icu_cori"
+                    placeholder="e.g. rtsp://124.123.89.162:31554/live/kitchen_view_1"
                     value={cameraModal.url}
                     onChange={e => setCameraModal({ ...cameraModal, url: e.target.value })}
                   />

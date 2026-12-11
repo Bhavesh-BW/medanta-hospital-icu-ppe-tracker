@@ -1,6 +1,6 @@
-"""ICU PPE Tracker — Continuous multi-camera PPE compliance & violation monitoring.
+"""Harley's kitchen hygiene tracker.
 
-Ingests 3 live ICU RTSP camera streams, runs YOLO11-pose for person detection & face
+Watches the kitchen camera, runs YOLO11-pose for person detection and face
 visibility estimation + retrained best.pt PPE detection (mask, surgical_cap, gloves, surgical_gown).
 Prevents false-positive mask violations when a person is facing away (back to camera).
 Serves both the REST/MJPEG streaming API and the built React Dashboard UI from dist/.
@@ -25,9 +25,16 @@ import cv2
 import numpy as np
 import torch
 from ultralytics import YOLO
+from webrtc_hub import WebRTCHub
 
 ROOT = pathlib.Path(__file__).resolve().parent
 MODELS = ROOT / 'models'
+ATTENDANCE_BACKEND = pathlib.Path(os.environ.get(
+    'ATTENDANCE_BACKEND',
+    str(ROOT.parent.parent / 'medanta-hospital-attendance' / 'backend'),
+))
+ATTENDANCE_DB = os.environ.get('FACE_TRACKER_DB', str(ATTENDANCE_BACKEND / 'face_tracker.db'))
+ATTENDANCE_MODELS = ATTENDANCE_BACKEND / 'models'
 DIST_DIR = ROOT / 'dist'
 KEY_FILE = ROOT / '.service-key'
 KEY = os.environ.get('VISION_SERVICE_KEY', KEY_FILE.read_text().strip() if KEY_FILE.exists() else '')
@@ -35,7 +42,7 @@ LIVE_DB_PATH = os.environ.get('PPE_TRACKER_DB', str(ROOT / 'ppe_tracker.db'))
 DEMO_DB_PATH = str(ROOT / 'ppe_tracker_demo.db')
 RECORDINGS_DIR = ROOT / "recordings"
 if not RECORDINGS_DIR.exists():
-    RECORDINGS_DIR = Path(r"d:\Python Projects\recordings")
+    RECORDINGS_DIR = pathlib.Path(r"d:\Python Projects\recordings")
 
 def get_playlist(path_or_dir):
     if not path_or_dir:
@@ -113,10 +120,18 @@ ITEM_COLORS = {
     'surgical_gown': COLOR_ITEM_GOWN,
 }
 
+WEAR_LABELS = {
+    'mask': 'face mask',
+    'surgical_cap': 'hair cover',
+    'gloves': 'gloves',
+    'surgical_gown': 'apron',
+}
+
+def wear_label(name):
+    return WEAR_LABELS.get(name, str(name or '').replace('_', ' '))
+
 DEFAULT_CAMERAS = [
-    {'stream': 'icu_8_backside', 'name': 'ICU 8 Backside', 'role': 'inside', 'url': f'{RTSP_BASE}/icu_8_backside'},
-    {'stream': 'icu_8_in', 'name': 'ICU 8 Inside', 'role': 'inside', 'url': f'{RTSP_BASE}/icu_8_in'},
-    {'stream': 'icu_cori', 'name': 'ICU 7 8 Corridor', 'role': 'corridor', 'url': f'{RTSP_BASE}/icu_cori'},
+    {'stream': 'kitchen_view_1', 'name': 'Kitchen View 1', 'role': 'inside', 'url': f'{RTSP_BASE}/kitchen_view_1'},
 ]
 
 
@@ -174,15 +189,26 @@ class Store:
             cols = [c[1] for c in self.db.execute("PRAGMA table_info(devices)").fetchall()]
             if 'url' not in cols:
                 self.db.execute("ALTER TABLE devices ADD COLUMN url TEXT")
+            event_cols = [c[1] for c in self.db.execute("PRAGMA table_info(events)").fetchall()]
+            if 'employee_id' not in event_cols:
+                self.db.execute("ALTER TABLE events ADD COLUMN employee_id TEXT")
+            if 'employee_name' not in event_cols:
+                self.db.execute("ALTER TABLE events ADD COLUMN employee_name TEXT")
             self.db.commit()
 
-            count = self.db.execute('SELECT COUNT(*) FROM devices').fetchone()[0]
-            if count == 0:
-                now = int(time.time() * 1000)
-                for cam in DEFAULT_CAMERAS:
-                    self.db.execute('INSERT OR IGNORE INTO devices VALUES(?,?,?,1,?,?)',
-                                    (cam['stream'], cam['name'], cam['role'], now, cam.get('url', '')))
-                self.db.commit()
+            now = int(time.time() * 1000)
+            self.db.execute("UPDATE devices SET active=0 WHERE stream != 'kitchen_view_1'")
+            kitchen = DEFAULT_CAMERAS[0]
+            self.db.execute('''
+                INSERT INTO devices (stream, name, role, active, created_at, url)
+                VALUES (?, ?, ?, 1, ?, ?)
+                ON CONFLICT(stream) DO UPDATE SET
+                    name = excluded.name,
+                    role = excluded.role,
+                    active = 1,
+                    url = excluded.url
+            ''', (kitchen['stream'], kitchen['name'], kitchen['role'], now, kitchen.get('url', '')))
+            self.db.commit()
 
         def _daily_cleanup_worker():
             time.sleep(120)
@@ -207,8 +233,9 @@ class Store:
             rules = json.loads(self.setting('rules', '{}'))
         except Exception:
             rules = {}
+        saved = [item for item in rules.get('required_ppe', ['mask', 'surgical_cap']) if item != 'surgical_gown']
         return {
-            'required_ppe': rules.get('required_ppe', ['mask', 'surgical_cap']),
+            'required_ppe': saved or ['mask', 'surgical_cap'],
             'person_conf': float(rules.get('person_conf', 0.35)),
             'ppe_conf': float(rules.get('ppe_conf', 0.20)),
             'cooldown_s': int(rules.get('cooldown_s', 6)),
@@ -217,7 +244,7 @@ class Store:
     def save_rules(self, body):
         rules = self.rules()
         if 'required_ppe' in body and isinstance(body['required_ppe'], list):
-            valid = {'mask', 'surgical_cap', 'gloves', 'surgical_gown'}
+            valid = {'mask', 'surgical_cap', 'gloves'}
             rules['required_ppe'] = [x.strip().lower() for x in body['required_ppe'] if x.strip().lower() in valid]
         if 'person_conf' in body:
             rules['person_conf'] = max(0.1, min(0.9, float(body['person_conf'])))
@@ -296,17 +323,38 @@ class Store:
         except Exception as e:
             print(f"[Store] Retention cleanup error: {e}")
 
-    def save_event(self, stream, camera_name, status, missing, detected, confidence, ts, photo=None, person_photo=None):
+    def save_event(self, stream, camera_name, status, missing, detected, confidence, ts, photo=None, person_photo=None, employee_id=None, employee_name=None):
         eid = uuid.uuid4().hex
         with self.lock:
-            self.db.execute('INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)',
-                            (eid, stream, camera_name, status, json.dumps(missing), json.dumps(detected),
-                             float(confidence), ts, photo, person_photo))
+            self.db.execute(
+                '''INSERT INTO events
+                   (id, stream, camera_name, status, missing, detected, confidence, ts, photo, person_photo, employee_id, employee_name)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (eid, stream, camera_name, status, json.dumps(missing), json.dumps(detected),
+                 float(confidence), ts, photo, person_photo, employee_id, employee_name))
             self.db.commit()
         return eid
 
+    def _event_from_row(self, r):
+        return {
+            'id': r[0],
+            'stream': r[1],
+            'camera_name': r[2],
+            'status': r[3],
+            'missing': json.loads(r[4] or '[]'),
+            'detected': json.loads(r[5] or '[]'),
+            'confidence': round(r[6], 2),
+            'ts': r[7],
+            'time': format_ist_time(r[7]),
+            'date': format_ist_time(r[7], '%d %b %Y'),
+            'photo_url': f'/events/{r[0]}/photo' if r[8] else None,
+            'person_url': f'/events/{r[0]}/person' if r[9] else None,
+            'employee_id': r[10] if len(r) > 10 else None,
+            'employee_name': r[11] if len(r) > 11 else None,
+        }
+
     def events(self, since=0, until=None, status=None, stream=None, limit=200):
-        query = 'SELECT id, stream, camera_name, status, missing, detected, confidence, ts, (photo IS NOT NULL), (person_photo IS NOT NULL) FROM events WHERE ts>=?'
+        query = 'SELECT id, stream, camera_name, status, missing, detected, confidence, ts, (photo IS NOT NULL), (person_photo IS NOT NULL), employee_id, employee_name FROM events WHERE ts>=?'
         params = [since]
         if until is not None:
             query += ' AND ts<=?'
@@ -321,20 +369,7 @@ class Store:
         params.append(limit)
         with self.lock:
             rows = self.db.execute(query, params).fetchall()
-        return [{
-            'id': r[0],
-            'stream': r[1],
-            'camera_name': r[2],
-            'status': r[3],
-            'missing': json.loads(r[4] or '[]'),
-            'detected': json.loads(r[5] or '[]'),
-            'confidence': round(r[6], 2),
-            'ts': r[7],
-            'time': format_ist_time(r[7]),
-            'date': format_ist_time(r[7], '%d %b %Y'),
-            'photo_url': f'/events/{r[0]}/photo' if r[8] else None,
-            'person_url': f'/events/{r[0]}/person' if r[9] else None,
-        } for r in rows]
+        return [self._event_from_row(r) for r in rows]
 
     def events_paginated(self, since=0, until=None, status=None, stream=None, page=1, page_size=10):
         base_where = ' WHERE ts>=?'
@@ -358,24 +393,11 @@ class Store:
             offset = (page - 1) * page_size
             total_pages = max(1, (total_count + page_size - 1) // page_size)
 
-            data_query = 'SELECT id, stream, camera_name, status, missing, detected, confidence, ts, (photo IS NOT NULL), (person_photo IS NOT NULL) FROM events' + base_where + ' ORDER BY ts DESC LIMIT ? OFFSET ?'
+            data_query = 'SELECT id, stream, camera_name, status, missing, detected, confidence, ts, (photo IS NOT NULL), (person_photo IS NOT NULL), employee_id, employee_name FROM events' + base_where + ' ORDER BY ts DESC LIMIT ? OFFSET ?'
             data_params = list(params) + [page_size, offset]
             rows = self.db.execute(data_query, data_params).fetchall()
 
-        evs = [{
-            'id': r[0],
-            'stream': r[1],
-            'camera_name': r[2],
-            'status': r[3],
-            'missing': json.loads(r[4] or '[]'),
-            'detected': json.loads(r[5] or '[]'),
-            'confidence': round(r[6], 2),
-            'ts': r[7],
-            'time': format_ist_time(r[7]),
-            'date': format_ist_time(r[7], '%d %b %Y'),
-            'photo_url': f'/events/{r[0]}/photo' if r[8] else None,
-            'person_url': f'/events/{r[0]}/person' if r[9] else None,
-        } for r in rows]
+        evs = [self._event_from_row(r) for r in rows]
 
         return {
             'events': evs,
@@ -415,8 +437,154 @@ class Engine:
         self.ppe_model = YOLO(str(MODELS / 'best.pt'))
         print(f'PPE models ready! Names: {self.ppe_model.names}', flush=True)
 
+        self.face_detector = None
+        self.arcface_sess = None
+        self.arcface_input = None
+        self.gallery_matrix = None
+        self.gallery_people = []
+        self.gallery_loaded_at = 0.0
+        self.person_tracks = {}
+        self._next_track = 1
+        det_path = ATTENDANCE_MODELS / 'face_detection_yunet_2023mar.onnx'
+        rec_path = ATTENDANCE_MODELS / 'w600k_mbf.onnx'
+        if det_path.exists():
+            self.face_detector = cv2.FaceDetectorYN_create(str(det_path), '', (320, 240), 0.6, 0.3, 5000)
+        if rec_path.exists():
+            try:
+                import onnxruntime as ort
+                self.arcface_sess = ort.InferenceSession(str(rec_path), providers=['CPUExecutionProvider'])
+                self.arcface_input = self.arcface_sess.get_inputs()[0].name
+                print('Kitchen face match ready (attendance gallery).', flush=True)
+            except Exception as exc:
+                print(f'Attendance face model unavailable: {exc}', flush=True)
+        self._load_staff_gallery(force=True)
+
         self.last_event_time = {}
         threading.Thread(target=self.infer_loop, daemon=True).start()
+
+    def _load_staff_gallery(self, force=False):
+        now = time.time()
+        if not force and (now - self.gallery_loaded_at) < 45:
+            return
+        self.gallery_loaded_at = now
+        if not os.path.exists(ATTENDANCE_DB) or self.arcface_sess is None:
+            self.gallery_matrix = None
+            self.gallery_people = []
+            return
+        try:
+            conn = sqlite3.connect(ATTENDANCE_DB, timeout=5.0)
+            rows = conn.execute(
+                'SELECT id, name, embedding_json FROM unique_visitors WHERE embedding_json IS NOT NULL AND embedding_json != ""'
+            ).fetchall()
+            conn.close()
+        except Exception as exc:
+            print(f'Staff gallery read failed: {exc}', flush=True)
+            return
+        vecs = []
+        people = []
+        for emp_id, name, raw in rows:
+            try:
+                arr = np.asarray(json.loads(raw), dtype=np.float32).flatten()
+            except Exception:
+                continue
+            if arr.size != 512:
+                continue
+            norm = float(np.linalg.norm(arr))
+            if norm < 1e-6:
+                continue
+            label = (name or '').strip() or emp_id
+            vecs.append(arr / norm)
+            people.append({'id': emp_id, 'name': label})
+        if vecs:
+            self.gallery_matrix = np.vstack(vecs).astype(np.float32)
+            self.gallery_people = people
+            print(f'Staff gallery loaded: {len(people)} employees.', flush=True)
+        else:
+            self.gallery_matrix = None
+            self.gallery_people = []
+
+    def _match_employee(self, frame, bbox):
+        if self.face_detector is None or self.arcface_sess is None or self.gallery_matrix is None:
+            return None, None, 0.0
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        ox, oy = max(0, x1), max(0, y1)
+        h = max(1, y2 - y1)
+        crop = frame[oy:min(frame.shape[0], y1 + int(h * 0.62)), ox:min(frame.shape[1], x2)]
+        if crop.size == 0 or crop.shape[0] < 40 or crop.shape[1] < 40:
+            return None, None, 0.0
+        self.face_detector.setInputSize((crop.shape[1], crop.shape[0]))
+        _, faces = self.face_detector.detect(crop)
+        if faces is None or len(faces) == 0:
+            return None, None, 0.0
+        face = max(faces, key=lambda f: float(f[-1]))
+        if float(face[-1]) < 0.6 or len(face) < 14:
+            return None, None, 0.0
+        pts = np.array([
+            [face[4] + ox, face[5] + oy],
+            [face[6] + ox, face[7] + oy],
+            [face[8] + ox, face[9] + oy],
+            [face[10] + ox, face[11] + oy],
+            [face[12] + ox, face[13] + oy],
+        ], dtype=np.float32)
+        dst = np.array([
+            [38.2946, 51.6963],
+            [73.5318, 51.5014],
+            [56.0252, 71.7366],
+            [41.5493, 92.3655],
+            [70.7299, 92.2041],
+        ], dtype=np.float32)
+        tform, _ = cv2.estimateAffinePartial2D(pts, dst)
+        if tform is None:
+            return None, None, 0.0
+        warped = cv2.warpAffine(frame, tform, (112, 112), borderValue=0.0)
+        blob = np.transpose((warped.astype(np.float32) - 127.5) / 127.5, (2, 0, 1))[np.newaxis, ...]
+        emb = self.arcface_sess.run(None, {self.arcface_input: blob})[0][0]
+        norm = float(np.linalg.norm(emb))
+        if norm < 1e-6:
+            return None, None, 0.0
+        sims = self.gallery_matrix @ (emb / norm)
+        idx = int(np.argmax(sims))
+        score = float(sims[idx])
+        if score < 0.45:
+            return None, None, score
+        person = self.gallery_people[idx]
+        return person['id'], person['name'], score
+
+    def _assign_track(self, stream, bbox, now, used):
+        tracks = self.person_tracks.setdefault(stream, [])
+        x1, y1, x2, y2 = [float(v) for v in bbox]
+        best, best_iou = None, 0.25
+        for tr in tracks:
+            if id(tr) in used:
+                continue
+            bx1, by1, bx2, by2 = tr['bbox']
+            ix1, iy1 = max(x1, bx1), max(y1, by1)
+            ix2, iy2 = min(x2, bx2), min(y2, by2)
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            union = max(1.0, (x2 - x1) * (y2 - y1) + (bx2 - bx1) * (by2 - by1) - inter)
+            iou = inter / union
+            if iou > best_iou:
+                best, best_iou = tr, iou
+        if best is None:
+            best = {
+                'id': self._next_track,
+                'bbox': (x1, y1, x2, y2),
+                'last_seen': now,
+                'employee_id': None,
+                'employee_name': None,
+                'open_missing': set(),
+                'absent_hits': {},
+                'present_hits': {},
+                'last_identify': 0.0,
+            }
+            self._next_track += 1
+            tracks.append(best)
+        else:
+            best['bbox'] = (x1, y1, x2, y2)
+            best['last_seen'] = now
+        used.add(id(best))
+        self.person_tracks[stream] = [tr for tr in tracks if now - tr['last_seen'] < 3.0 or id(tr) in used]
+        return best
 
     def sync(self):
         wanted = {d['stream']: d for d in self.store.devices() if d['active']}
@@ -450,6 +618,7 @@ class Engine:
                     self.workers.pop(s, None)
 
     def capture(self, stream):
+        os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = 'rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|loglevel;error'
         while True:
             with self.lock:
                 if stream not in self.workers:
@@ -467,7 +636,7 @@ class Engine:
             is_file = (playlist and len(playlist) > 0 and os.path.isfile(playlist[0])) or os.path.isfile(current_source)
 
             cap = cv2.VideoCapture(current_source, cv2.CAP_FFMPEG,
-                                   [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 6000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 6000])
+                                   [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000])
             if not cap.isOpened():
                 with self.lock:
                     if stream in self.workers:
@@ -489,6 +658,7 @@ class Engine:
                 except Exception:
                     pass
 
+            last_preview = 0.0
             while True:
                 with self.lock:
                     if stream not in self.workers:
@@ -497,7 +667,16 @@ class Engine:
                     if self.workers[stream].get('reconnect'):
                         break
 
-                ok, frame = cap.read()
+                if is_file:
+                    ok, frame = cap.read()
+                else:
+                    got = False
+                    for _ in range(3):
+                        if not cap.grab():
+                            got = False
+                            break
+                        got = True
+                    ok, frame = cap.retrieve() if got else (False, None)
                 if not ok or frame is None:
                     if is_file and playlist:
                         playlist_idx = (playlist_idx + 1) % len(playlist)
@@ -516,6 +695,20 @@ class Engine:
                         cap.release()
                         return
                     self.workers[stream]['latest'] = (frame, time.monotonic())
+                now_m = time.monotonic()
+                if not is_file and now_m - last_preview >= 0.12:
+                    last_preview = now_m
+                    view_h, view_w = frame.shape[:2]
+                    view = frame
+                    if view_w > 960:
+                        view = cv2.resize(frame, (960, max(1, int(view_h * 960 / view_w))))
+                    ok_j, buf = cv2.imencode('.jpg', view, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+                    if ok_j:
+                        with self.lock:
+                            live = self.workers.get(stream)
+                            if live is not None and now_m - live.get('annotated_at', 0) > 0.7:
+                                live['jpeg'] = buf.tobytes()
+                                live['sequence'] += 1
                 if is_file and frame_delay > 0:
                     time.sleep(frame_delay)
             cap.release()
@@ -535,7 +728,7 @@ class Engine:
             required_ppe = rules['required_ppe']
             person_conf = rules['person_conf']
             ppe_conf = rules['ppe_conf']
-            cooldown_s = rules['cooldown_s']
+            self._load_staff_gallery()
 
             for stream, (original, captured), worker in items:
                 last_captured[stream] = captured
@@ -559,16 +752,64 @@ class Engine:
                             xyxy = b.xyxy[0].cpu().numpy().astype(int)
                             conf = float(b.conf[0].cpu().numpy())
 
-                            face_visible = True
-                            if self.has_pose and getattr(p_res, 'keypoints', None) is not None and idx < len(p_res.keypoints):
+                            face_visible = False
+                            face_complete = False
+                            hands_visible = False
+                            if self.has_pose and getattr(p_res, 'keypoints', None) is not None and idx < len(p_res.keypoints) and p_res.keypoints.conf is not None:
                                 kp_conf = p_res.keypoints.conf[idx].cpu().numpy()
+                                kp_xy = p_res.keypoints.xy[idx].cpu().numpy()
+                                if len(kp_conf) < 11:
+                                    kp_conf = None
+                            else:
+                                kp_conf = None
+                            if kp_conf is not None:
                                 nose_conf = float(kp_conf[0])
                                 l_eye_conf = float(kp_conf[1])
                                 r_eye_conf = float(kp_conf[2])
-                                # Face is visible if nose OR either eye is detected
                                 face_visible = (nose_conf >= 0.28) or (l_eye_conf >= 0.28 or r_eye_conf >= 0.28)
+                                looking_down = False
+                                both_eyes = l_eye_conf >= 0.40 and r_eye_conf >= 0.40
+                                if nose_conf >= 0.28 and both_eyes:
+                                    eye_y = (float(kp_xy[1][1]) + float(kp_xy[2][1])) * 0.5
+                                    drop = float(kp_xy[0][1]) - eye_y
+                                    eye_span = max(8.0, abs(float(kp_xy[1][0]) - float(kp_xy[2][0])))
+                                    shoulder_span = abs(float(kp_xy[5][0]) - float(kp_xy[6][0]))
+                                    # A turned or bowed face hides the mask. Both eyes must sit
+                                    # apart, and the nose must stay just under them.
+                                    if eye_span < max(10.0, shoulder_span * 0.12):
+                                        looking_down = True
+                                    elif drop >= eye_span * 0.95:
+                                        looking_down = True
+                                    elif float(kp_conf[5]) >= 0.25 and float(kp_conf[6]) >= 0.25:
+                                        span = max(12.0, ((float(kp_xy[5][1]) + float(kp_xy[6][1])) * 0.5) - eye_y)
+                                        if drop / span >= 0.20:
+                                            looking_down = True
+                                # The whole face has to be toward the camera before a missing mask counts.
+                                face_complete = nose_conf >= 0.45 and both_eyes and not looking_down
+                                frame_h, frame_w = frame.shape[:2]
 
-                            persons.append({'bbox': xyxy, 'conf': conf, 'face_visible': face_visible})
+                                def hand_presented(wrist_i, elbow_i, shoulder_i):
+                                    if float(kp_conf[wrist_i]) < 0.55 or float(kp_conf[elbow_i]) < 0.35:
+                                        return False
+                                    wx, wy = float(kp_xy[wrist_i][0]), float(kp_xy[wrist_i][1])
+                                    ex, ey = float(kp_xy[elbow_i][0]), float(kp_xy[elbow_i][1])
+                                    sx, sy = float(kp_xy[shoulder_i][0]), float(kp_xy[shoulder_i][1])
+                                    if wx < 16 or wy < 16 or wx > frame_w - 16 or wy > frame_h - 16:
+                                        return False
+                                    forearm = ((wx - ex) ** 2 + (wy - ey) ** 2) ** 0.5
+                                    upper = ((ex - sx) ** 2 + (ey - sy) ** 2) ** 0.5
+                                    return forearm >= max(18.0, upper * 0.45)
+
+                                # A glove is judged only when a hand is held out where the camera can see it.
+                                hands_visible = hand_presented(9, 7, 5) or hand_presented(10, 8, 6)
+
+                            persons.append({
+                                'bbox': xyxy,
+                                'conf': conf,
+                                'face_visible': face_visible,
+                                'face_complete': face_complete,
+                                'hands_visible': hands_visible,
+                            })
 
                     # Stage 2: Detect PPE items (best.pt)
                     ppe_res = self.ppe_model(frame, conf=ppe_conf, imgsz=640, device=DEVICE, verbose=False)[0]
@@ -585,6 +826,7 @@ class Engine:
                     person_count = len(persons)
                     compliant_count = 0
                     violation_count = 0
+                    used_tracks = set()
 
                     for p in persons:
                         px1, py1, px2, py2 = p['bbox']
@@ -602,74 +844,99 @@ class Engine:
                                 matched_items.append(it)
 
                         detected_names = list({it['name'] for it in matched_items})
+                        track = self._assign_track(stream, (px1, py1, px2, py2), time.time(), used_tracks)
+                        if p['face_visible'] and (not track['employee_id'] or time.time() - track['last_identify'] > 8):
+                            emp_id, emp_name, emp_score = self._match_employee(frame, (px1, py1, px2, py2))
+                            track['last_identify'] = time.time()
+                            if emp_id and (not track['employee_id'] or emp_score >= 0.5):
+                                track['employee_id'] = emp_id
+                                track['employee_name'] = emp_name
 
-                        missing = []
+                        judged_missing = set()
+                        judged_present = set()
                         for req in required_ppe:
-                            if req == 'mask' and not p['face_visible']:
+                            if req == 'mask' and req in detected_names:
+                                track['mask_seen_at'] = time.time()
+                            worn_recently = (time.time() - track.get('mask_seen_at', 0)) < 15
+                            if req == 'mask' and req not in detected_names and (
+                                not p.get('face_complete') or worn_recently
+                            ):
+                                track['absent_hits']['mask'] = 0
+                                track['open_missing'].discard('mask')
                                 continue
-                            if req not in detected_names:
-                                missing.append(req)
+                            if req == 'gloves' and req not in detected_names and not p.get('hands_visible'):
+                                track['absent_hits']['gloves'] = 0
+                                track['open_missing'].discard('gloves')
+                                continue
+                            if req in detected_names:
+                                judged_present.add(req)
+                            else:
+                                judged_missing.add(req)
 
+                        newly_missing = []
+                        for item in judged_missing:
+                            track['present_hits'][item] = 0
+                            track['absent_hits'][item] = track['absent_hits'].get(item, 0) + 1
+                            if item not in track['open_missing'] and track['absent_hits'][item] >= 2:
+                                track['open_missing'].add(item)
+                                newly_missing.append(item)
+                        for item in judged_present:
+                            track['absent_hits'][item] = 0
+                            track['present_hits'][item] = track['present_hits'].get(item, 0) + 1
+                            if item in track['open_missing'] and track['present_hits'][item] >= 2:
+                                track['open_missing'].discard(item)
+
+                        missing = sorted(judged_missing)
                         is_compliant = len(missing) == 0
+                        who = track['employee_name'] or track['employee_id'] or 'Unnamed staff'
 
                         if is_compliant:
                             compliant_count += 1
                             box_color = COLOR_COMPLIANT
-                            badge = 'COMPLIANT [Cap, Face Away]' if not p['face_visible'] else 'COMPLIANT'
+                            badge = f'{who} · COMPLIANT' if p['face_visible'] else f'{who} · FACE TURNED'
                         else:
                             violation_count += 1
                             box_color = COLOR_VIOLATION
-                            badge = f"VIOLATION: NO {', '.join(missing).upper()}"
+                            badge = who + ' · MISSING ' + ', '.join(wear_label(item).upper() for item in missing)
 
-                        # Draw person bounding box
                         cv2.rectangle(frame, (px1, py1), (px2, py2), box_color, 2)
-
-                        # Top badge
-                        label = f"{badge} ({round(p['conf'] * 100)}%)"
-                        t_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2)[0]
+                        label = badge[:64]
+                        t_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 2)[0]
                         cv2.rectangle(frame, (px1, max(0, py1 - 24)), (px1 + t_size[0] + 8, py1), box_color, -1)
                         cv2.putText(frame, label, (px1 + 4, max(16, py1 - 6)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2, cv2.LINE_AA)
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 2, cv2.LINE_AA)
 
-                        # Draw detected item boxes inside person
                         for it in matched_items:
                             ix1, iy1, ix2, iy2 = it['bbox']
                             it_color = ITEM_COLORS.get(it['name'], (255, 255, 255))
                             cv2.rectangle(frame, (ix1, iy1), (ix2, iy2), it_color, 2)
-                            cv2.putText(frame, it['name'], (ix1, max(14, iy1 - 4)),
+                            cv2.putText(frame, wear_label(it['name']), (ix1, max(14, iy1 - 4)),
                                         cv2.FONT_HERSHEY_SIMPLEX, 0.45, it_color, 1, cv2.LINE_AA)
 
-                        # Save event with spatial-temporal cooldown
-                        grid_key = (stream, px1 // 80, py1 // 80)
-                        last_ts = self.last_event_time.get(grid_key, 0)
-                        if (time.time() - last_ts) > cooldown_s:
-                            self.last_event_time[grid_key] = time.time()
+                        if newly_missing:
                             crop_margin = 15
                             cy1 = max(0, py1 - crop_margin)
                             cy2 = min(frame.shape[0], py2 + crop_margin)
                             cx1 = max(0, px1 - crop_margin)
                             cx2 = min(frame.shape[1], px2 + crop_margin)
                             p_crop = frame[cy1:cy2, cx1:cx2]
-
                             ok1, p_jpg = cv2.imencode('.jpg', p_crop, [cv2.IMWRITE_JPEG_QUALITY, 80])
                             ok2, f_jpg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
-
                             self.store.save_event(
                                 stream=stream,
                                 camera_name=worker['name'],
-                                status='compliant' if is_compliant else 'violation',
-                                missing=missing,
+                                status='violation',
+                                missing=newly_missing,
                                 detected=detected_names,
                                 confidence=p['conf'],
                                 ts=now_ms,
                                 photo=f_jpg.tobytes() if ok2 else None,
-                                person_photo=p_jpg.tobytes() if ok1 else None
+                                person_photo=p_jpg.tobytes() if ok1 else None,
+                                employee_id=track['employee_id'],
+                                employee_name=track['employee_name'],
                             )
                             self.stats['checks'] += 1
-                            if is_compliant:
-                                self.stats['compliant'] += 1
-                            else:
-                                self.stats['violations'] += 1
+                            self.stats['violations'] += 1
 
                     scan_ms = (time.monotonic() - t0) * 1000
                     # Bandwidth optimization: resize stream output to 720p and quality 65
@@ -681,6 +948,7 @@ class Engine:
                         with self.lock:
                             if stream in self.workers:
                                 worker['jpeg'] = jpeg.tobytes()
+                                worker['annotated_at'] = time.monotonic()
                                 worker['sequence'] += 1
                                 now_mon = time.monotonic()
                                 fps = 1 / max(now_mon - worker['last_out'], 0.001) if worker['last_out'] else 0
@@ -952,9 +1220,28 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {'devices': self.store.devices()})
             if path_str == '/rules':
                 return self.send_json(200, self.store.save_rules(data))
+            if path_str == '/webrtc':
+                stream = (data.get('stream') or '').strip()
+                sdp = data.get('sdp') or ''
+                if not stream or not sdp:
+                    return self.send_json(400, {'error': 'stream and sdp are required'})
+
+                def get_jpeg(stream_id=stream):
+                    with self.engine.lock:
+                        worker = self.engine.workers.get(stream_id)
+                        return worker['jpeg'] if worker else None
+
+                try:
+                    answer = WEBRTC.offer(sdp, get_jpeg)
+                except Exception as exc:
+                    return self.send_json(500, {'error': str(exc)[:300]})
+                return self.send_json(200, answer)
             return self.send_json(404, {'error': 'Not found'})
         except Exception as err:
             return self.send_json(400, {'error': str(err)[:200]})
+
+
+WEBRTC = WebRTCHub()
 
 
 def main():
@@ -966,7 +1253,7 @@ def main():
 
     bind = os.environ.get('PPE_BIND', '0.0.0.0')
     port = int(os.environ.get('PPE_PORT', '8186'))
-    print(f'ICU PPE Tracker server ready on http://{bind}:{port}', flush=True)
+    print(f"Harley's kitchen hygiene ready on http://{bind}:{port}", flush=True)
     ThreadingHTTPServer((bind, port), Handler).serve_forever()
 
 

@@ -1,7 +1,7 @@
 @echo off
-title Medanta Hospital - ICU PPE Kit Compliance Monitor
+title Harley's - Kitchen Hygiene
 echo ======================================================================
-echo   Medanta Hospital - ICU PPE Kit Compliance Monitor
+echo   Harley's - Kitchen Hygiene
 echo   Opening at: http://localhost:8186
 echo ======================================================================
 cd /d "%~dp0backend"
