@@ -68,16 +68,7 @@ def get_playlist(path_or_dir):
         return [p]
     return [p]
 
-DEMO_PPE_RECORDINGS = {
-    'icu_8_backside': str(RECORDINGS_DIR / "icu_8_backside"),
-    'ICU8Backside': str(RECORDINGS_DIR / "icu_8_backside"),
-    'icu_8_in': str(RECORDINGS_DIR / "icu_8_in"),
-    'ICU8Inside': str(RECORDINGS_DIR / "icu_8_in"),
-    'icu_cori': str(RECORDINGS_DIR / "icu_cori"),
-    'ICU8Cori': str(RECORDINGS_DIR / "icu_cori"),
-    'icu_2': str(RECORDINGS_DIR / "icu_2"),
-    'icu2': str(RECORDINGS_DIR / "icu_2"),
-}
+DEMO_PPE_RECORDINGS = {}
 MODE_STATE_FILE = ROOT / "feed_mode.json"
 CURRENT_FEED_MODE = 'live'
 if os.path.exists(MODE_STATE_FILE):
@@ -723,7 +714,7 @@ class Engine:
                     return
                 worker = self.workers[stream]
                 if CURRENT_FEED_MODE == 'demo':
-                    rtsp_url = DEMO_PPE_RECORDINGS.get(stream, str(RECORDINGS_DIR / "icu_8_backside"))
+                    rtsp_url = DEMO_PPE_RECORDINGS.get(stream, str(RECORDINGS_DIR / "kitchen_view_1"))
                 else:
                     rtsp_url = worker.get('url') or (stream if (stream.startswith('rtsp://') or stream.startswith('http://')) else f'{RTSP_BASE}/{stream}')
                 worker['reconnect'] = False

@@ -6,7 +6,7 @@
 
 ## 🚀 Key Features
 - Real-time YOLOv11 person detection paired with YOLOv11-pose estimation
-- Multi-class PPE compliance verification (Mask, Gown, Gloves, Cap)
+- Kitchen wear check for a face mask, gloves, and a hair cover
 - Automated violation logging with timestamped incident snapshots
 - Zones for the kitchen camera can be drawn on the live view
 - Live MJPEG stream with color-coded bounding boxes and compliance HUD
