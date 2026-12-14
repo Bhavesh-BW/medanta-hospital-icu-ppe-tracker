@@ -424,7 +424,7 @@ class Engine:
             cam_url = d.get('url') or (stream if (stream.startswith('rtsp://') or stream.startswith('http://')) else f'{RTSP_BASE}/{stream}')
             if stream not in self.workers:
                 with self.lock:
-                    self.workers[stream] = {
+                    my_worker = {
                         'name': d['name'],
                         'role': d['role'],
                         'url': cam_url,
@@ -432,10 +432,13 @@ class Engine:
                         'latest': None,
                         'jpeg': None,
                         'sequence': 0,
+                        'viewers': 0,
+                        'last_view_ts': 0.0,
                         'last_out': 0,
                         'meta': {'fps': 0, 'scan_ms': 0, 'persons': 0, 'compliant': 0, 'violations': 0, 'error': None}
                     }
-                threading.Thread(target=self.capture, args=(stream,), daemon=True).start()
+                    self.workers[stream] = my_worker
+                threading.Thread(target=self.capture, args=(stream, my_worker), daemon=True).start()
             else:
                 with self.lock:
                     w = self.workers[stream]
@@ -449,14 +452,17 @@ class Engine:
                 if s not in wanted:
                     self.workers.pop(s, None)
 
-    def capture(self, stream):
+    def capture(self, stream, my_worker=None):
         while True:
             with self.lock:
-                if stream not in self.workers:
+                worker = self.workers.get(stream)
+                if not worker or (my_worker is not None and worker is not my_worker):
                     return
-                worker = self.workers[stream]
+                if my_worker is None:
+                    my_worker = worker
                 if CURRENT_FEED_MODE == 'demo':
-                    rtsp_url = DEMO_PPE_RECORDINGS.get(stream, str(RECORDINGS_DIR / "icu_8_backside"))
+                    stream_dir = RECORDINGS_DIR / stream
+                    rtsp_url = DEMO_PPE_RECORDINGS.get(stream, str(stream_dir) if stream_dir.exists() else str(RECORDINGS_DIR / "icu_8_backside"))
                 else:
                     rtsp_url = worker.get('url') or (stream if (stream.startswith('rtsp://') or stream.startswith('http://')) else f'{RTSP_BASE}/{stream}')
                 worker['reconnect'] = False
@@ -470,15 +476,20 @@ class Engine:
                                    [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 6000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 6000])
             if not cap.isOpened():
                 with self.lock:
-                    if stream in self.workers:
-                        self.workers[stream]['meta']['error'] = 'Connecting to camera...'
+                    if self.workers.get(stream) is my_worker:
+                        my_worker['meta']['error'] = 'Connecting to camera...'
+                    elif my_worker is not None:
+                        cap.release()
+                        return
                 cap.release()
                 time.sleep(3)
                 continue
 
             with self.lock:
-                if stream in self.workers:
-                    self.workers[stream]['meta']['error'] = None
+                if self.workers.get(stream) is not my_worker:
+                    cap.release()
+                    return
+                my_worker['meta']['error'] = None
 
             video_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
             frame_delay = 1.0 / max(10.0, min(30.0, video_fps)) if is_file else 0.0
@@ -491,10 +502,10 @@ class Engine:
 
             while True:
                 with self.lock:
-                    if stream not in self.workers:
+                    if self.workers.get(stream) is not my_worker:
                         cap.release()
                         return
-                    if self.workers[stream].get('reconnect'):
+                    if my_worker.get('reconnect'):
                         break
 
                 ok, frame = cap.read()
@@ -512,10 +523,10 @@ class Engine:
                 if not is_file and frame.std() < 12.0:
                     continue
                 with self.lock:
-                    if stream not in self.workers:
+                    if self.workers.get(stream) is not my_worker:
                         cap.release()
                         return
-                    self.workers[stream]['latest'] = (frame, time.monotonic())
+                    my_worker['latest'] = (frame, time.monotonic())
                 if is_file and frame_delay > 0:
                     time.sleep(frame_delay)
             cap.release()
@@ -585,6 +596,7 @@ class Engine:
                     person_count = len(persons)
                     compliant_count = 0
                     violation_count = 0
+                    evaluated_persons = []
 
                     for p in persons:
                         px1, py1, px2, py2 = p['bbox']
@@ -621,75 +633,103 @@ class Engine:
                             box_color = COLOR_VIOLATION
                             badge = f"VIOLATION: NO {', '.join(missing).upper()}"
 
-                        # Draw person bounding box
-                        cv2.rectangle(frame, (px1, py1), (px2, py2), box_color, 2)
+                        evaluated_persons.append({
+                            'bbox': p['bbox'],
+                            'conf': p['conf'],
+                            'matched_items': matched_items,
+                            'detected_names': detected_names,
+                            'missing': missing,
+                            'is_compliant': is_compliant,
+                            'box_color': box_color,
+                            'badge': badge,
+                        })
 
-                        # Top badge
-                        label = f"{badge} ({round(p['conf'] * 100)}%)"
-                        t_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2)[0]
-                        cv2.rectangle(frame, (px1, max(0, py1 - 24)), (px1 + t_size[0] + 8, py1), box_color, -1)
-                        cv2.putText(frame, label, (px1 + 4, max(16, py1 - 6)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2, cv2.LINE_AA)
+                    now_wall = time.time()
+                    log_interval_s = max(10.0, float(cooldown_s or 10.0))
+                    should_log = (len(evaluated_persons) > 0) and ((now_wall - self.last_event_time.get(stream, 0.0)) >= log_interval_s)
 
-                        # Draw detected item boxes inside person
-                        for it in matched_items:
-                            ix1, iy1, ix2, iy2 = it['bbox']
-                            it_color = ITEM_COLORS.get(it['name'], (255, 255, 255))
-                            cv2.rectangle(frame, (ix1, iy1), (ix2, iy2), it_color, 2)
-                            cv2.putText(frame, it['name'], (ix1, max(14, iy1 - 4)),
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, it_color, 1, cv2.LINE_AA)
+                    with self.lock:
+                        curr_w = self.workers.get(stream)
+                        if curr_w is not worker:
+                            continue
+                        has_viewer = (curr_w.get('viewers', 0) > 0) or (curr_w.get('jpeg') is None)
 
-                        # Save event with spatial-temporal cooldown
-                        grid_key = (stream, px1 // 80, py1 // 80)
-                        last_ts = self.last_event_time.get(grid_key, 0)
-                        if (time.time() - last_ts) > cooldown_s:
-                            self.last_event_time[grid_key] = time.time()
-                            crop_margin = 15
-                            cy1 = max(0, py1 - crop_margin)
-                            cy2 = min(frame.shape[0], py2 + crop_margin)
-                            cx1 = max(0, px1 - crop_margin)
-                            cx2 = min(frame.shape[1], px2 + crop_margin)
-                            p_crop = frame[cy1:cy2, cx1:cx2]
+                    if has_viewer or should_log:
+                        for ep in evaluated_persons:
+                            px1, py1, px2, py2 = ep['bbox']
+                            box_color = ep['box_color']
+                            cv2.rectangle(frame, (px1, py1), (px2, py2), box_color, 2)
 
-                            ok1, p_jpg = cv2.imencode('.jpg', p_crop, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                            ok2, f_jpg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
+                            label = f"{ep['badge']} ({round(ep['conf'] * 100)}%)"
+                            t_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2)[0]
+                            cv2.rectangle(frame, (px1, max(0, py1 - 24)), (px1 + t_size[0] + 8, py1), box_color, -1)
+                            cv2.putText(frame, label, (px1 + 4, max(16, py1 - 6)),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2, cv2.LINE_AA)
 
-                            self.store.save_event(
-                                stream=stream,
-                                camera_name=worker['name'],
-                                status='compliant' if is_compliant else 'violation',
-                                missing=missing,
-                                detected=detected_names,
-                                confidence=p['conf'],
-                                ts=now_ms,
-                                photo=f_jpg.tobytes() if ok2 else None,
-                                person_photo=p_jpg.tobytes() if ok1 else None
-                            )
-                            self.stats['checks'] += 1
-                            if is_compliant:
-                                self.stats['compliant'] += 1
-                            else:
-                                self.stats['violations'] += 1
+                            for it in ep['matched_items']:
+                                ix1, iy1, ix2, iy2 = it['bbox']
+                                it_color = ITEM_COLORS.get(it['name'], (255, 255, 255))
+                                cv2.rectangle(frame, (ix1, iy1), (ix2, iy2), it_color, 2)
+                                cv2.putText(frame, it['name'], (ix1, max(14, iy1 - 4)),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, it_color, 1, cv2.LINE_AA)
+
+                    if should_log:
+                        self.last_event_time[stream] = now_wall
+                        violations_list = [ep for ep in evaluated_persons if not ep['is_compliant']]
+                        chosen = max(violations_list, key=lambda ep: ep['conf']) if violations_list else max(evaluated_persons, key=lambda ep: ep['conf'])
+                        px1, py1, px2, py2 = chosen['bbox']
+                        crop_margin = 15
+                        cy1 = max(0, py1 - crop_margin)
+                        cy2 = min(frame.shape[0], py2 + crop_margin)
+                        cx1 = max(0, px1 - crop_margin)
+                        cx2 = min(frame.shape[1], px2 + crop_margin)
+                        p_crop = frame[cy1:cy2, cx1:cx2]
+
+                        ok1, p_jpg = cv2.imencode('.jpg', p_crop, [cv2.IMWRITE_JPEG_QUALITY, 80]) if p_crop.size > 0 else (False, None)
+                        ok2, f_jpg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
+
+                        self.store.save_event(
+                            stream=stream,
+                            camera_name=worker['name'],
+                            status='compliant' if chosen['is_compliant'] else 'violation',
+                            missing=chosen['missing'],
+                            detected=chosen['detected_names'],
+                            confidence=chosen['conf'],
+                            ts=now_ms,
+                            photo=f_jpg.tobytes() if ok2 else None,
+                            person_photo=p_jpg.tobytes() if ok1 else None
+                        )
+                        self.stats['checks'] += 1
+                        if chosen['is_compliant']:
+                            self.stats['compliant'] += 1
+                        else:
+                            self.stats['violations'] += 1
 
                     scan_ms = (time.monotonic() - t0) * 1000
-                    # Bandwidth optimization: resize stream output to 720p and quality 65
-                    disp_w = frame.shape[1]
-                    disp_h = frame.shape[0]
-                    stream_frame = cv2.resize(frame, (720, int(disp_h * (720 / disp_w)))) if disp_w > 720 else frame
-                    ok, jpeg = cv2.imencode('.jpg', stream_frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
-                    if ok:
-                        with self.lock:
-                            if stream in self.workers:
-                                worker['jpeg'] = jpeg.tobytes()
+                    jpeg_bytes = None
+                    if has_viewer:
+                        # Bandwidth optimization: resize stream output to 720p and quality 65 only while viewers are active
+                        disp_w = frame.shape[1]
+                        disp_h = frame.shape[0]
+                        stream_frame = cv2.resize(frame, (720, int(disp_h * (720 / disp_w)))) if disp_w > 720 else frame
+                        ok, jpeg = cv2.imencode('.jpg', stream_frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
+                        if ok:
+                            jpeg_bytes = jpeg.tobytes()
+
+                    with self.lock:
+                        if self.workers.get(stream) is worker:
+                            if jpeg_bytes is not None:
+                                worker['jpeg'] = jpeg_bytes
                                 worker['sequence'] += 1
-                                now_mon = time.monotonic()
-                                fps = 1 / max(now_mon - worker['last_out'], 0.001) if worker['last_out'] else 0
-                                worker['last_out'] = now_mon
-                                worker['meta']['fps'] = round(worker['meta']['fps'] * 0.7 + fps * 0.3, 1)
-                                worker['meta']['scan_ms'] = round(scan_ms, 1)
-                                worker['meta']['persons'] = person_count
-                                worker['meta']['compliant'] = compliant_count
-                                worker['meta']['violations'] = violation_count
+                            now_mon = time.monotonic()
+                            fps = 1 / max(now_mon - worker['last_out'], 0.001) if worker['last_out'] else 0
+                            worker['last_out'] = now_mon
+                            worker['meta']['fps'] = round(worker['meta']['fps'] * 0.7 + fps * 0.3, 1)
+                            worker['meta']['scan_ms'] = round(scan_ms, 1)
+                            worker['meta']['persons'] = person_count
+                            worker['meta']['compliant'] = compliant_count
+                            worker['meta']['violations'] = violation_count
+                            if jpeg_bytes is not None:
                                 self.lock.notify_all()
                 except Exception as err:
                     with self.lock:
@@ -748,6 +788,7 @@ class Engine:
         with self.lock:
             for s in list(self.workers):
                 self.workers.pop(s, None)
+            self.lock.notify_all()
         self.sync()
         return {'ok': True, 'mode': mode, 'active_db': os.path.basename(DB_PATH)}
 
@@ -865,8 +906,10 @@ class Handler(BaseHTTPRequestHandler):
                 stream = path_str.split('/stream.mjpg')[0].replace('/devices/', '').strip('/')
                 with self.engine.lock:
                     worker = self.engine.workers.get(stream)
-                if not worker:
-                    return self.send_json(404, {'error': f'Stream {stream} not registered'})
+                    if not worker:
+                        return self.send_json(404, {'error': f'Stream {stream} not registered'})
+                    worker['viewers'] = worker.get('viewers', 0) + 1
+                    worker['last_view_ts'] = time.monotonic()
                 self.send_response(200)
                 self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
                 self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate')
@@ -875,33 +918,44 @@ class Handler(BaseHTTPRequestHandler):
                 seq = -1
                 try:
                     while True:
+                        placeholder_name = None
+                        frame_bytes = None
                         with self.engine.lock:
                             curr = self.engine.workers.get(stream)
                             if not curr:
                                 return
+                            if curr is not worker:
+                                worker['viewers'] = max(0, worker.get('viewers', 1) - 1)
+                                worker = curr
+                                worker['viewers'] = worker.get('viewers', 0) + 1
+                            curr['last_view_ts'] = time.monotonic()
                             if curr['jpeg'] is None:
-                                # Standby placeholder frame
-                                placeholder = np.zeros((480, 854, 3), dtype=np.uint8)
-                                cv2.putText(placeholder, f"{curr.get('name', stream)} - Connecting...", (50, 240),
-                                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (120, 160, 255), 2)
-                                _, frame_bytes = cv2.imencode('.jpg', placeholder, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                                frame_bytes = frame_bytes.tobytes()
-                                self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ' + str(len(frame_bytes)).encode() + b'\r\n\r\n' + frame_bytes + b'\r\n')
-                                self.wfile.flush()
-                                time.sleep(1.0)
-                                continue
-
-                            if curr['sequence'] == seq:
+                                placeholder_name = curr.get('name', stream)
+                            elif curr['sequence'] == seq:
                                 self.engine.lock.wait_for(
                                     lambda: self.engine.workers.get(stream, {}).get('sequence', seq) != seq,
                                     timeout=0.5
                                 )
                                 continue
-                            seq, frame_bytes = curr['sequence'], curr['jpeg']
+                            else:
+                                seq, frame_bytes = curr['sequence'], curr['jpeg']
+                        if placeholder_name is not None:
+                            placeholder = np.zeros((480, 854, 3), dtype=np.uint8)
+                            cv2.putText(placeholder, f"{placeholder_name} - Connecting...", (50, 240),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (120, 160, 255), 2)
+                            _, enc = cv2.imencode('.jpg', placeholder, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                            frame_bytes = enc.tobytes()
+                            self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ' + str(len(frame_bytes)).encode() + b'\r\n\r\n' + frame_bytes + b'\r\n')
+                            self.wfile.flush()
+                            time.sleep(1.0)
+                            continue
                         self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ' + str(len(frame_bytes)).encode() + b'\r\n\r\n' + frame_bytes + b'\r\n')
                         self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                     return
+                finally:
+                    with self.engine.lock:
+                        worker['viewers'] = max(0, worker.get('viewers', 1) - 1)
 
             # 2. Static UI Files (Single-Page React App from dist/)
             if DIST_DIR.exists():

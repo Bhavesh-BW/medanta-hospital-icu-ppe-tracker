@@ -20,6 +20,9 @@ export function App() {
   const [modalImage, setModalImage] = useState(null);
   const [error, setError] = useState(null);
   const [feedSource, setFeedSource] = useState('live');
+  const [streamsPlaying, setStreamsPlaying] = useState(true);
+  const [pausedStreams, setPausedStreams] = useState({});
+  const [streamEpoch, setStreamEpoch] = useState(0);
 
   // 3-slot fixed grid state (Slot 1, Slot 2, Slot 3)
   const [gridSlots, setGridSlots] = useState(() => {
@@ -155,6 +158,7 @@ export function App() {
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.mode) {
         setFeedSource(data.mode);
+        setStreamEpoch(v => v + 1);
         fetchData();
         fetchEvents(1, pageSize);
       }
@@ -211,6 +215,37 @@ export function App() {
   const workers = state?.workers || {};
   const isRunning = Boolean(state?.running);
   const complianceRate = analytics?.compliance_rate ?? 100;
+
+  const isStreamActive = (streamKey) => streamsPlaying && !pausedStreams[streamKey];
+
+  const toggleAllStreams = () => {
+    setStreamsPlaying(prev => {
+      const next = !prev;
+      if (next) {
+        setPausedStreams({});
+        setStreamEpoch(v => v + 1);
+      }
+      return next;
+    });
+  };
+
+  const toggleSingleStream = (streamKey) => {
+    if (!streamsPlaying) {
+      const nextPaused = {};
+      devices.forEach(d => {
+        if (d.stream !== streamKey) nextPaused[d.stream] = true;
+      });
+      setPausedStreams(nextPaused);
+      setStreamsPlaying(true);
+      setStreamEpoch(v => v + 1);
+      return;
+    }
+    setPausedStreams(prev => {
+      const wasPaused = Boolean(prev[streamKey]);
+      if (wasPaused) setStreamEpoch(v => v + 1);
+      return { ...prev, [streamKey]: !wasPaused };
+    });
+  };
 
   // Helper to find a device by stream key, id, or url
   const findDevice = (streamKey) => {
@@ -478,6 +513,21 @@ export function App() {
             </div>
 
             <div className="flex">
+              <button
+                type="button"
+                className={`btn sm ${streamsPlaying ? '' : 'primary'}`}
+                onClick={toggleAllStreams}
+                title={streamsPlaying ? 'Pause all live video streams to save network bandwidth while AI inference continues' : 'Resume all live video streams'}
+                style={{
+                  background: streamsPlaying ? '#f1f5f9' : '#0284c7',
+                  color: streamsPlaying ? '#1e293b' : '#ffffff',
+                  borderColor: streamsPlaying ? '#cbd5e1' : '#0284c7',
+                  fontWeight: 700,
+                }}
+              >
+                {streamsPlaying ? '⏸ Pause All Streams' : '▶ Play All Streams'}
+              </button>
+
               {viewMode === 'focus' ? (
                 <div className="flex">
                   <span style={{ fontSize: 11, fontWeight: 700 }}>Select Camera:</span>
@@ -508,6 +558,7 @@ export function App() {
                   const currentStream = gridSlots[slotIdx];
                   const currentDev = findDevice(currentStream) || (devices[slotIdx] ? devices[slotIdx] : null);
                   const worker = currentDev ? workers[currentDev.stream] : null;
+                  const slotActive = currentDev ? isStreamActive(currentDev.stream) : false;
 
                   if (!currentDev) {
                     /* Empty Slot Placeholder */
@@ -556,6 +607,27 @@ export function App() {
                           </span>
                         </div>
                         <div className="flex" style={{ gap: 6 }}>
+                          {/* Per-Tile Stream Pause / Play Button */}
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleSingleStream(currentDev.stream);
+                            }}
+                            title={slotActive ? `Pause ${currentDev.name} video stream to save bandwidth` : `Resume ${currentDev.name} video stream`}
+                            style={{
+                              padding: '2px 7px',
+                              fontSize: 10,
+                              background: slotActive ? '#334155' : '#0284c7',
+                              color: '#f8fafc',
+                              borderColor: slotActive ? '#475569' : '#0284c7',
+                              fontWeight: 700
+                            }}
+                          >
+                            {slotActive ? '⏸ Pause' : '▶ Play'}
+                          </button>
+
                           {/* Quick Edit Camera URL & Name Button */}
                           <button
                             className="btn sm"
@@ -607,21 +679,58 @@ export function App() {
                       <div
                         className="cam-stage"
                         onClick={() => {
+                          if (!slotActive) return;
                           setFocusStream(currentDev.stream);
                           setViewMode('focus');
                         }}
                       >
-                        <img
-                          src={`/api/devices/${currentDev.stream}/stream.mjpg`}
-                          alt={currentDev.name}
-                          onError={e => {
-                            e.target.style.display = 'none';
-                            if (e.target.nextSibling) e.target.nextSibling.style.display = 'block';
-                          }}
-                        />
-                        <div className="cam-empty" style={{ display: 'none' }}>
-                          Connecting to {currentDev.name} stream...
-                        </div>
+                        {slotActive ? (
+                          <>
+                            <img
+                              key={`grid-${slotIdx}-${currentDev.stream}-${feedSource}-${streamEpoch}`}
+                              src={`/api/devices/${currentDev.stream}/stream.mjpg?v=${streamEpoch}`}
+                              alt={currentDev.name}
+                              onError={e => {
+                                e.target.style.display = 'none';
+                                if (e.target.nextSibling) e.target.nextSibling.style.display = 'block';
+                              }}
+                            />
+                            <div className="cam-empty" style={{ display: 'none' }}>
+                              Connecting to {currentDev.name} stream...
+                            </div>
+                          </>
+                        ) : (
+                          <div
+                            className="cam-empty"
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 8,
+                              padding: 16,
+                              textAlign: 'center',
+                              color: '#94a3b8',
+                            }}
+                          >
+                            <div style={{ fontWeight: 700, color: '#e2e8f0', fontSize: 13 }}>
+                              ⏸ Stream Paused
+                            </div>
+                            <div style={{ fontSize: 11 }}>
+                              AI inference running in background ({worker?.fps || 0} FPS)
+                            </div>
+                            <button
+                              type="button"
+                              className="btn primary sm"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleSingleStream(currentDev.stream);
+                              }}
+                            >
+                              ▶ Resume Stream
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
@@ -634,11 +743,28 @@ export function App() {
                   const currentDev = findDevice(focusStream) || devices[0];
                   if (!currentDev) return <div className="cam-empty">No active camera selected.</div>;
                   const worker = workers[currentDev.stream];
+                  const focusActive = isStreamActive(currentDev.stream);
                   return (
                     <div className="cam-tile active">
                       <div className="cam-tile-head">
                         <span>📹 {currentDev.name} · {currentDev.url || currentDev.stream}</span>
                         <div className="flex">
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => toggleSingleStream(currentDev.stream)}
+                            title={focusActive ? 'Pause video stream to save bandwidth' : 'Resume video stream'}
+                            style={{
+                              padding: '2px 8px',
+                              fontSize: 10,
+                              background: focusActive ? '#334155' : '#0284c7',
+                              color: '#f8fafc',
+                              borderColor: focusActive ? '#475569' : '#0284c7',
+                              fontWeight: 700,
+                            }}
+                          >
+                            {focusActive ? '⏸ Pause Stream' : '▶ Play Stream'}
+                          </button>
                           <button
                             className="btn sm"
                             onClick={() => openEditModal(currentDev)}
@@ -655,10 +781,40 @@ export function App() {
                         </div>
                       </div>
                       <div className="cam-stage" style={{ minHeight: 480 }}>
-                        <img
-                          src={`/api/devices/${currentDev.stream}/stream.mjpg`}
-                          alt={currentDev.name}
-                        />
+                        {focusActive ? (
+                          <img
+                            key={`focus-${currentDev.stream}-${feedSource}-${streamEpoch}`}
+                            src={`/api/devices/${currentDev.stream}/stream.mjpg?v=${streamEpoch}`}
+                            alt={currentDev.name}
+                          />
+                        ) : (
+                          <div
+                            className="cam-empty"
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 10,
+                              minHeight: 480,
+                              color: '#94a3b8',
+                            }}
+                          >
+                            <div style={{ fontWeight: 700, color: '#e2e8f0', fontSize: 15 }}>
+                              ⏸ Stream Paused — AI inference running in background
+                            </div>
+                            <div style={{ fontSize: 12 }}>
+                              {worker?.fps || 0} FPS · {worker?.persons || 0} Persons · {worker?.violations || 0} Violations
+                            </div>
+                            <button
+                              type="button"
+                              className="btn primary sm"
+                              onClick={() => toggleSingleStream(currentDev.stream)}
+                            >
+                              ▶ Resume Stream
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
