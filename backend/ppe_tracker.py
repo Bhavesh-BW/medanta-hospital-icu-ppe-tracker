@@ -130,6 +130,66 @@ WEAR_LABELS = {
 def wear_label(name):
     return WEAR_LABELS.get(name, str(name or '').replace('_', ' '))
 
+
+def canonical_ppe(name):
+    """Map the current best.pt labels onto the names the kitchen screen uses."""
+    key = str(name or '').strip().lower().replace(' ', '_').replace('-', '_')
+    return {
+        'cap': 'surgical_cap',
+        'hair_cap': 'surgical_cap',
+        'surgical_cap': 'surgical_cap',
+        'with_cap': 'surgical_cap',
+        'glove': 'gloves',
+        'gloves': 'gloves',
+        'with_glove': 'gloves',
+        'mask': 'mask',
+        'face_mask': 'mask',
+        'surgical_gown': 'surgical_gown',
+    }.get(key, key)
+
+
+def item_on_person(item, person_box, wrists=None):
+    """True when this wear item belongs to the person.
+
+    A hair cover sits on the crown, so its center is often just above the body box.
+    """
+    px1, py1, px2, py2 = person_box
+    pw = max(1, px2 - px1)
+    ph = max(1, py2 - py1)
+    ix1, iy1, ix2, iy2 = item['bbox']
+    cx = (ix1 + ix2) // 2
+    cy = (iy1 + iy2) // 2
+    pad_x = int(pw * 0.18)
+    pad_y = int(ph * 0.15)
+    inside = (px1 - pad_x <= cx <= px2 + pad_x) and (py1 - pad_y <= cy <= py2 + pad_y)
+    if inside:
+        return True
+    if item.get('name') == 'surgical_cap':
+        head_top = py1 - int(ph * 0.45)
+        head_bottom = py1 + int(ph * 0.40)
+        return (px1 - pad_x <= cx <= px2 + pad_x) and (head_top <= cy <= head_bottom)
+    if item.get('name') != 'gloves':
+        return False
+    # A gloved hand is held out past the body, or hangs just below it.
+    side = int(pw * 0.55)
+    below = int(ph * 0.35)
+    if (px1 - side <= cx <= px2 + side) and (py1 - int(ph * 0.05) <= cy <= py2 + below):
+        return True
+    reach = max(40, int(pw * 0.30))
+    for wrist in wrists or []:
+        wx, wy = wrist
+        if abs(cx - wx) <= reach and abs(cy - wy) <= reach:
+            return True
+    return False
+
+
+def point_in_box(point, box, pad=6):
+    if point is None:
+        return False
+    x, y = point
+    x1, y1, x2, y2 = box
+    return (x1 - pad) <= x <= (x2 + pad) and (y1 - pad) <= y <= (y2 + pad)
+
 DEFAULT_CAMERAS = [
     {'stream': 'kitchen_view_1', 'name': 'Kitchen View 1', 'role': 'inside', 'url': f'{RTSP_BASE}/kitchen_view_1'},
 ]
@@ -436,6 +496,12 @@ class Engine:
         print(f'Loading retrained PPE model from {MODELS / "best.pt"} on {DEVICE} ...', flush=True)
         self.ppe_model = YOLO(str(MODELS / 'best.pt'))
         print(f'PPE models ready! Names: {self.ppe_model.names}', flush=True)
+        mask_path = MODELS / 'best_v1.pt'
+        self.mask_model = None
+        if mask_path.exists():
+            print(f'Loading mask model from {mask_path.name} on {DEVICE} ...', flush=True)
+            self.mask_model = YOLO(str(mask_path))
+            print(f'Mask model ready! Names: {self.mask_model.names}', flush=True)
 
         self.face_detector = None
         self.arcface_sess = None
@@ -502,6 +568,38 @@ class Engine:
         else:
             self.gallery_matrix = None
             self.gallery_people = []
+
+    def _nose_and_mouth(self, frame, bbox):
+        """Nose and mouth points when a real face is looking at the camera."""
+        if self.face_detector is None:
+            return None, None
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        height = max(1, y2 - y1)
+        ox, oy = max(0, x1), max(0, y1)
+        crop = frame[oy:min(frame.shape[0], y1 + int(height * 0.55)), ox:min(frame.shape[1], x2)]
+        if crop.size == 0 or crop.shape[0] < 36 or crop.shape[1] < 36:
+            return None, None
+        try:
+            self.face_detector.setInputSize((crop.shape[1], crop.shape[0]))
+            _, faces = self.face_detector.detect(crop)
+            if faces is None or len(faces) == 0:
+                return None, None
+            face = max(faces, key=lambda item: float(item[-1]))
+            if float(face[-1]) < 0.5 or len(face) < 14:
+                return None, None
+            eye = ((float(face[4]) - float(face[6])) ** 2 + (float(face[5]) - float(face[7])) ** 2) ** 0.5
+            if eye < max(8.0, float(face[2]) * 0.18):
+                return None, None
+            nose = (float(face[8]) + ox, float(face[9]) + oy)
+            mouth = (
+                (float(face[10]) + float(face[12])) * 0.5 + ox,
+                (float(face[11]) + float(face[13])) * 0.5 + oy,
+            )
+            if mouth[1] <= nose[1]:
+                return None, None
+            return nose, mouth
+        except Exception:
+            return None, None
 
     def _match_employee(self, frame, bbox):
         if self.face_detector is None or self.arcface_sess is None or self.gallery_matrix is None:
@@ -755,6 +853,7 @@ class Engine:
                             face_visible = False
                             face_complete = False
                             hands_visible = False
+                            wrists = []
                             if self.has_pose and getattr(p_res, 'keypoints', None) is not None and idx < len(p_res.keypoints) and p_res.keypoints.conf is not None:
                                 kp_conf = p_res.keypoints.conf[idx].cpu().numpy()
                                 kp_xy = p_res.keypoints.xy[idx].cpu().numpy()
@@ -786,6 +885,16 @@ class Engine:
                                             looking_down = True
                                 # The whole face has to be toward the camera before a missing mask counts.
                                 face_complete = nose_conf >= 0.45 and both_eyes and not looking_down
+                                pose_nose = None
+                                pose_mouth = None
+                                if face_complete:
+                                    pose_nose = (float(kp_xy[0][0]), float(kp_xy[0][1]))
+                                    eye_x = (float(kp_xy[1][0]) + float(kp_xy[2][0])) * 0.5
+                                    eye_y = (float(kp_xy[1][1]) + float(kp_xy[2][1])) * 0.5
+                                    pose_mouth = (
+                                        pose_nose[0] + (pose_nose[0] - eye_x) * 0.9,
+                                        pose_nose[1] + (pose_nose[1] - eye_y) * 0.9,
+                                    )
                                 frame_h, frame_w = frame.shape[:2]
 
                                 def hand_presented(wrist_i, elbow_i, shoulder_i):
@@ -802,6 +911,9 @@ class Engine:
 
                                 # A glove is judged only when a hand is held out where the camera can see it.
                                 hands_visible = hand_presented(9, 7, 5) or hand_presented(10, 8, 6)
+                                for wrist_i in (9, 10):
+                                    if float(kp_conf[wrist_i]) >= 0.35:
+                                        wrists.append((float(kp_xy[wrist_i][0]), float(kp_xy[wrist_i][1])))
 
                             persons.append({
                                 'bbox': xyxy,
@@ -809,18 +921,39 @@ class Engine:
                                 'face_visible': face_visible,
                                 'face_complete': face_complete,
                                 'hands_visible': hands_visible,
+                                'wrists': wrists,
+                                'pose_nose': pose_nose if kp_conf is not None else None,
+                                'pose_mouth': pose_mouth if kp_conf is not None else None,
                             })
 
                     # Stage 2: Detect PPE items (best.pt)
-                    ppe_res = self.ppe_model(frame, conf=ppe_conf, imgsz=640, device=DEVICE, verbose=False)[0]
+                    # A worn hair cover often scores just under the general cutoff.
+                    cap_conf = min(ppe_conf, 0.12)
+                    ppe_res = self.ppe_model(frame, conf=cap_conf, imgsz=640, device=DEVICE, verbose=False)[0]
                     items_found = []
                     if ppe_res.boxes is not None and len(ppe_res.boxes) > 0:
                         for b in ppe_res.boxes:
                             xyxy = b.xyxy[0].cpu().numpy().astype(int)
                             cls_id = int(b.cls[0].cpu().numpy())
                             conf = float(b.conf[0].cpu().numpy())
-                            cls_name = self.ppe_model.names.get(cls_id, 'item')
+                            cls_name = canonical_ppe(self.ppe_model.names.get(cls_id, 'item'))
+                            if cls_name in ('surgical_cap', 'gloves'):
+                                if conf < cap_conf:
+                                    continue
+                            elif conf < ppe_conf:
+                                continue
                             items_found.append({'bbox': xyxy, 'name': cls_name, 'conf': conf})
+                    if self.mask_model is not None:
+                        mask_res = self.mask_model(frame, conf=ppe_conf, imgsz=640, device=DEVICE, verbose=False)[0]
+                        if mask_res.boxes is not None and len(mask_res.boxes) > 0:
+                            for b in mask_res.boxes:
+                                cls_id = int(b.cls[0].cpu().numpy())
+                                cls_name = canonical_ppe(self.mask_model.names.get(cls_id, 'item'))
+                                if cls_name != 'mask':
+                                    continue
+                                xyxy = b.xyxy[0].cpu().numpy().astype(int)
+                                conf = float(b.conf[0].cpu().numpy())
+                                items_found.append({'bbox': xyxy, 'name': 'mask', 'conf': conf})
 
                     # Stage 3: Match PPE items to persons & check compliance
                     person_count = len(persons)
@@ -835,15 +968,58 @@ class Engine:
                         pad_x = int(pw * 0.15)
                         pad_y = int(ph * 0.15)
 
-                        matched_items = []
-                        for it in items_found:
-                            ix1, iy1, ix2, iy2 = it['bbox']
-                            cx = (ix1 + ix2) // 2
-                            cy = (iy1 + iy2) // 2
-                            if (px1 - pad_x <= cx <= px2 + pad_x) and (py1 - pad_y <= cy <= py2 + pad_y):
-                                matched_items.append(it)
-
+                        matched_items = [it for it in items_found if item_on_person(it, (px1, py1, px2, py2), p.get('wrists'))]
                         detected_names = list({it['name'] for it in matched_items})
+                        # The full-frame pass can miss a cap on the crown. Look again at the head.
+                        if 'surgical_cap' not in detected_names and pw > 36 and ph > 48:
+                            frame_h, frame_w = frame.shape[:2]
+                            hx1 = max(0, px1 - pad_x)
+                            hy1 = max(0, py1 - int(ph * 0.35))
+                            hx2 = min(frame_w, px2 + pad_x)
+                            hy2 = min(frame_h, py1 + int(ph * 0.42))
+                            if hx2 - hx1 > 24 and hy2 - hy1 > 24:
+                                head = frame[hy1:hy2, hx1:hx2]
+                                head_res = self.ppe_model(head, conf=cap_conf, imgsz=320, device=DEVICE, verbose=False)[0]
+                                if head_res.boxes is not None:
+                                    for b in head_res.boxes:
+                                        cls_id = int(b.cls[0].cpu().numpy())
+                                        cls_name = canonical_ppe(self.ppe_model.names.get(cls_id, 'item'))
+                                        if cls_name != 'surgical_cap':
+                                            continue
+                                        conf = float(b.conf[0].cpu().numpy())
+                                        box = b.xyxy[0].cpu().numpy().astype(int)
+                                        abs_box = [int(box[0] + hx1), int(box[1] + hy1), int(box[2] + hx1), int(box[3] + hy1)]
+                                        found = {'bbox': abs_box, 'name': 'surgical_cap', 'conf': conf}
+                                        if item_on_person(found, (px1, py1, px2, py2)):
+                                            matched_items.append(found)
+                                            detected_names.append('surgical_cap')
+                                            break
+                        if 'gloves' not in detected_names and p.get('wrists'):
+                            frame_h, frame_w = frame.shape[:2]
+                            xs = [point[0] for point in p['wrists']]
+                            ys = [point[1] for point in p['wrists']]
+                            reach = max(48, int(pw * 0.28))
+                            gx1 = max(0, int(min(xs) - reach))
+                            gy1 = max(0, int(min(ys) - reach))
+                            gx2 = min(frame_w, int(max(xs) + reach))
+                            gy2 = min(frame_h, int(max(ys) + reach))
+                            if gx2 - gx1 > 24 and gy2 - gy1 > 24:
+                                hand = frame[gy1:gy2, gx1:gx2]
+                                hand_res = self.ppe_model(hand, conf=cap_conf, imgsz=320, device=DEVICE, verbose=False)[0]
+                                if hand_res.boxes is not None:
+                                    for b in hand_res.boxes:
+                                        cls_id = int(b.cls[0].cpu().numpy())
+                                        cls_name = canonical_ppe(self.ppe_model.names.get(cls_id, 'item'))
+                                        if cls_name != 'gloves':
+                                            continue
+                                        conf = float(b.conf[0].cpu().numpy())
+                                        box = b.xyxy[0].cpu().numpy().astype(int)
+                                        abs_box = [int(box[0] + gx1), int(box[1] + gy1), int(box[2] + gx1), int(box[3] + gy1)]
+                                        found = {'bbox': abs_box, 'name': 'gloves', 'conf': conf}
+                                        if item_on_person(found, (px1, py1, px2, py2), p.get('wrists')):
+                                            matched_items.append(found)
+                                            detected_names.append('gloves')
+                                            break
                         track = self._assign_track(stream, (px1, py1, px2, py2), time.time(), used_tracks)
                         if p['face_visible'] and (not track['employee_id'] or time.time() - track['last_identify'] > 8):
                             emp_id, emp_name, emp_score = self._match_employee(frame, (px1, py1, px2, py2))
@@ -854,7 +1030,22 @@ class Engine:
 
                         judged_missing = set()
                         judged_present = set()
+                        mask_boxes = [it['bbox'] for it in matched_items if it['name'] == 'mask']
+                        nose_xy, mouth_xy = self._nose_and_mouth(frame, p['bbox'])
+                        if nose_xy is None:
+                            nose_xy, mouth_xy = p.get('pose_nose'), p.get('pose_mouth')
+                        mask_wrong = bool(
+                            mask_boxes and nose_xy and mouth_xy
+                            and not any(point_in_box(nose_xy, box) for box in mask_boxes)
+                            and not any(point_in_box(mouth_xy, box) for box in mask_boxes)
+                        )
+                        if not mask_wrong:
+                            track['absent_hits']['mask_wrong'] = 0
+                            track['open_missing'].discard('mask_wrong')
                         for req in required_ppe:
+                            if req == 'mask' and mask_wrong:
+                                judged_missing.add('mask_wrong')
+                                continue
                             if req == 'mask' and req in detected_names:
                                 track['mask_seen_at'] = time.time()
                             worn_recently = (time.time() - track.get('mask_seen_at', 0)) < 15
@@ -864,7 +1055,20 @@ class Engine:
                                 track['absent_hits']['mask'] = 0
                                 track['open_missing'].discard('mask')
                                 continue
-                            if req == 'gloves' and req not in detected_names and not p.get('hands_visible'):
+                            if req == 'surgical_cap' and req in detected_names:
+                                track['cap_seen_at'] = time.time()
+                            cap_worn_recently = (time.time() - track.get('cap_seen_at', 0)) < 15
+                            head_cut_off = py1 <= 16 or px1 <= 8 or px2 >= frame.shape[1] - 8 or pw < 36
+                            if req == 'surgical_cap' and req not in detected_names and (cap_worn_recently or head_cut_off):
+                                track['absent_hits']['surgical_cap'] = 0
+                                track['open_missing'].discard('surgical_cap')
+                                continue
+                            if req == 'gloves' and req in detected_names:
+                                track['glove_seen_at'] = time.time()
+                            glove_worn_recently = (time.time() - track.get('glove_seen_at', 0)) < 15
+                            if req == 'gloves' and req not in detected_names and (
+                                not p.get('hands_visible') or glove_worn_recently
+                            ):
                                 track['absent_hits']['gloves'] = 0
                                 track['open_missing'].discard('gloves')
                                 continue
@@ -897,7 +1101,13 @@ class Engine:
                         else:
                             violation_count += 1
                             box_color = COLOR_VIOLATION
-                            badge = who + ' · MISSING ' + ', '.join(wear_label(item).upper() for item in missing)
+                            phrases = []
+                            for item in missing:
+                                if item == 'mask_wrong':
+                                    phrases.append('FACE MASK IN THE WRONG PLACE')
+                                else:
+                                    phrases.append('MISSING ' + wear_label(item).upper())
+                            badge = who + ' · ' + ', '.join(phrases)
 
                         cv2.rectangle(frame, (px1, py1), (px2, py2), box_color, 2)
                         label = badge[:64]

@@ -454,7 +454,7 @@ export function App() {
       {/* Real-Time KPIs */}
       <section className="kpis">
         <div className="kpi" style={{ '--kpi': 'var(--teal-500)' }}>
-          <span>Kitchen Compliance</span>
+          <span>Kitchen wear</span>
           <b style={{ color: complianceRate < 80 ? 'var(--red-500)' : 'var(--teal-700)' }}>
             {complianceRate}%
           </b>
@@ -462,13 +462,13 @@ export function App() {
         </div>
 
         <div className="kpi" style={{ '--kpi': 'var(--green-500)' }}>
-          <span>Compliant Staff</span>
+          <span>Staff in proper wear</span>
           <b style={{ color: '#2f7d4a' }}>{analytics?.compliant_count ?? 0}</b>
           <small>Wearing the required items</small>
         </div>
 
         <div className="kpi" style={{ '--kpi': 'var(--red-500)' }}>
-          <span>Violations Logged</span>
+          <span>Missed wear</span>
           <b style={{ color: 'var(--red-500)' }}>{analytics?.violation_count ?? 0}</b>
           <small>Missing mask or hair cover</small>
         </div>
@@ -486,7 +486,7 @@ export function App() {
           <div className="head">
             <div>
               <h3>{devices.length === 1 ? 'Kitchen Camera' : `Kitchen Cameras (${devices.length})`}</h3>
-              <small>Green boxes are compliant · red boxes are missing wear</small>
+              <small>Green boxes mean proper wear · red boxes mean something is missing</small>
             </div>
             {viewMode === 'focus' ? (
               <select className="period-select" value={focusStream} onChange={e => setFocusStream(e.target.value)}>
@@ -555,7 +555,7 @@ export function App() {
                           ) : null}
 
                           <span className={`badge ${worker?.violations ? 'violation' : 'compliant'}`}>
-                            {worker?.violations ? `${worker.violations} Violation` : 'All Compliant'}
+                            {worker?.violations ? `${worker.violations} missed wear` : 'Proper wear'}
                           </span>
                         </div>
                       </div>
@@ -618,15 +618,15 @@ export function App() {
         <div className="card log-card">
           <div className="head">
             <div>
-              <h3>Compliance Log</h3>
+              <h3>Wear log</h3>
               <small>One count per employee until that item is worn again</small>
             </div>
 
             <div className="flex">
               <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
                 <option value="">All Events</option>
-                <option value="violation">Violations Only</option>
-                <option value="compliant">Compliant Only</option>
+                <option value="violation">Missed wear only</option>
+                <option value="compliant">Proper wear only</option>
               </select>
 
               <select value={streamFilter} onChange={e => setStreamFilter(e.target.value)}>
@@ -676,7 +676,7 @@ export function App() {
                       </td>
                       <td>
                         <span className={`badge ${ev.status}`}>
-                          {ev.status === 'compliant' ? '✓ COMPLIANT' : '⚠ VIOLATION'}
+                          {ev.status === 'compliant' ? '✓ PROPER WEAR' : '⚠ MISSED WEAR'}
                         </span>
                       </td>
                       <td>
@@ -684,7 +684,7 @@ export function App() {
                           {ev.missing && ev.missing.length > 0 ? (
                             ev.missing.map((m, idx) => (
                               <span key={idx} className="chip missing">
-                                No {wearLabel(m)}
+                                {m === 'mask_wrong' ? 'Face mask in the wrong place' : `No ${wearLabel(m)}`}
                               </span>
                             ))
                           ) : (
@@ -890,7 +890,7 @@ export function App() {
               </div>
 
               <button type="submit" className="btn primary" style={{ width: '100%', marginTop: 6 }}>
-                Update Protocol Rules
+                Save kitchen rules
               </button>
             </form>
 
@@ -900,7 +900,7 @@ export function App() {
             <div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
                 <h4 style={{ margin: 0, fontSize: 12, fontWeight: 800 }}>
-                  Registered Cameras ({devices.length})
+                  Kitchen cameras ({devices.length})
                 </h4>
                 <button
                   className="btn sm"
