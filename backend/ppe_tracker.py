@@ -80,7 +80,7 @@ if os.path.exists(MODE_STATE_FILE):
 
 DB_PATH = DEMO_DB_PATH if CURRENT_FEED_MODE == 'demo' else LIVE_DB_PATH
 RTSP_BASE = os.environ.get('RTSP_BASE', 'rtsp://124.123.89.162:31554/live')
-DEVICE = os.environ.get('DEVICE', 'cuda:0' if torch.cuda.is_available() else 'cpu')
+DEVICE = os.environ.get('DEVICE', 'cuda:0' if torch.cuda.is_available() else ('mps' if getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available() else 'cpu'))
 
 MIME_TYPES = {
     '.html': 'text/html; charset=utf-8',
@@ -724,8 +724,7 @@ class Engine:
             current_source = playlist[playlist_idx] if playlist else rtsp_url
             is_file = (playlist and len(playlist) > 0 and os.path.isfile(playlist[0])) or os.path.isfile(current_source)
 
-            cap = cv2.VideoCapture(current_source, cv2.CAP_FFMPEG,
-                                   [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000])
+            cap = cv2.VideoCapture(current_source, cv2.CAP_FFMPEG)
             if not cap.isOpened():
                 with self.lock:
                     if stream in self.workers:
@@ -756,16 +755,7 @@ class Engine:
                     if self.workers[stream].get('reconnect'):
                         break
 
-                if is_file:
-                    ok, frame = cap.read()
-                else:
-                    got = False
-                    for _ in range(3):
-                        if not cap.grab():
-                            got = False
-                            break
-                        got = True
-                    ok, frame = cap.retrieve() if got else (False, None)
+                ok, frame = cap.read()
                 if not ok or frame is None:
                     if is_file and playlist:
                         playlist_idx = (playlist_idx + 1) % len(playlist)
@@ -789,9 +779,9 @@ class Engine:
                     last_preview = now_m
                     view_h, view_w = frame.shape[:2]
                     view = frame
-                    if view_w > 960:
-                        view = cv2.resize(frame, (960, max(1, int(view_h * 960 / view_w))))
-                    ok_j, buf = cv2.imencode('.jpg', view, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+                    if view_w > 1280:
+                        view = cv2.resize(frame, (1280, max(1, int(view_h * 1280 / view_w))), interpolation=cv2.INTER_AREA)
+                    ok_j, buf = cv2.imencode('.jpg', view, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
                     if ok_j:
                         with self.lock:
                             live = self.workers.get(stream)
@@ -1140,11 +1130,11 @@ class Engine:
                             self.stats['violations'] += 1
 
                     scan_ms = (time.monotonic() - t0) * 1000
-                    # Bandwidth optimization: resize stream output to 720p and quality 65
+                    # Resize preview JPEG to max 1280px wide for smooth MJPEG streaming in UI
                     disp_w = frame.shape[1]
                     disp_h = frame.shape[0]
-                    stream_frame = cv2.resize(frame, (720, int(disp_h * (720 / disp_w)))) if disp_w > 720 else frame
-                    ok, jpeg = cv2.imencode('.jpg', stream_frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
+                    stream_frame = cv2.resize(frame, (1280, max(1, int(disp_h * (1280 / disp_w)))), interpolation=cv2.INTER_AREA) if disp_w > 1280 else frame
+                    ok, jpeg = cv2.imencode('.jpg', stream_frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
                     if ok:
                         with self.lock:
                             if stream in self.workers:
